@@ -16,6 +16,8 @@ not implement them.
   - [`complete`](#scheduler-complete)
   - [`fail`](#scheduler-fail)
 - [KV cache manager API](#kv-cache-manager-api-used-by-the-scheduler)
+  - [`acquire`](#kv-acquire)
+  - [`total_blocks` and `block_size`](#kv-pool-geometry)
   - [`estimate_additional_blocks`](#kv-estimate-additional-blocks)
   - [`prepare_batch`](#kv-prepare-batch)
   - [`commit_batch`](#kv-commit-batch)
@@ -74,6 +76,7 @@ class SchedulerConfig:
     max_batch_tokens: int
     max_batch_seqs: int
     max_prefill_chunk_tokens: int
+    max_context_length: int
     max_running_requests: int | None = None
     max_admission_bypasses: int = 8
     max_batch_bypasses: int = 8
@@ -159,8 +162,9 @@ this state, not an entry in the running pool.
 ### `add_request(request) -> None`
 
 Accepts an already tokenized request from the service layer and appends it to the waiting queue. It rejects duplicate
-IDs, empty prompts, invalid output limits, requests exceeding model context, and requests whose maximum KV requirement
-exceeds the entire pool. It does not reserve memory or move the request into the running pool.
+IDs, empty prompts, invalid output limits, requests exceeding model context (`max_context_length`), and requests whose
+maximum KV requirement, computed with the manager's `block_size`, exceeds `total_blocks`. It does not reserve memory
+or move the request into the running pool.
 
 <a id="scheduler-cancel"></a>
 ### `cancel(request_id) -> list[Event]`
@@ -174,8 +178,9 @@ The method returns any `FinishedEvent(reason="cancelled")` ready now; an in-flig
 ### `schedule() -> ScheduleResult`
 
 Considers candidate work from both the waiting queue and running pool, applying the admission and batch fairness
-policies. Waiting requests selected for a candidate batch enter the running pool with `phase=PREFILL`; this is a
-request state, not a separate prefill pool. A request skipped because capacity or batch limits prevent its selection
+policies. Waiting requests selected for a candidate batch enter the running pool with `phase=PREFILL` and a cache
+handle minted via `acquire`; this is a request state, not a separate prefill pool. A request skipped because capacity
+or batch limits prevent its selection
 accrues the corresponding bypass count. Once it reaches the configured bound, the scheduler must prioritize it when
 it can be admitted and its next operation can fit. This bounds scheduling opportunities, not wall-clock time.
 
@@ -222,12 +227,32 @@ not normal preemption.
 
 ```python
 class KVCacheManager:
+    total_blocks: int
+    block_size: int
+
+    def acquire(self, request: TokenizedRequest) -> CacheHandle: ...
     def estimate_additional_blocks(self, handle: CacheHandle, item: BatchItem) -> int: ...
     def prepare_batch(self, items: tuple[BatchItem, ...]) -> KVBatchLayout | None: ...
     def commit_batch(self, layout: KVBatchLayout) -> None: ...
     def abort_batch(self, layout: KVBatchLayout) -> None: ...
     def release(self, handle: CacheHandle) -> None: ...
 ```
+
+<a id="kv-acquire"></a>
+### `acquire(request) -> CacheHandle`
+
+Mints the handle that owns a request's reservation and blocks. The scheduler calls it when a waiting request is
+admitted into the running pool, before the request's first `prepare_batch` or `estimate_additional_blocks` call.
+A new handle carries a zero-block reservation claim and no physical blocks; `prepare_batch` assigns blocks as the
+request progresses. The manager retains the handle until `release` frees it.
+
+<a id="kv-pool-geometry"></a>
+### `total_blocks` and `block_size`
+
+Read-only pool geometry: `total_blocks` is the physical capacity of the KV block pool and `block_size` is the number
+of token slots per block. The scheduler uses them at `add_request` to reject requests whose maximum KV requirement
+exceeds the pool, and alongside `estimate_additional_blocks` to detect items that cannot fit the pool even when
+considered alone.
 
 <a id="kv-estimate-reservation"></a>
 <a id="kv-estimate-additional-blocks"></a>
@@ -248,8 +273,10 @@ batch and returns the corresponding block tables, write-slot mappings, and conte
 selected batch cannot be prepared with currently available KV capacity; no partial allocation is retained. The
 scheduler may then choose a smaller candidate batch. If even one request's next operation cannot be prepared alone,
 the scheduler marks that request `unrunnable`; capacity pressure caused by combining requests is temporary and must not
-terminate them. The manager's decision confirms KV capacity only; the scheduler remains responsible for batch token,
-sequence, and runner-workspace limits.
+terminate them. A single-item failure caused only by currently free capacity below the item's requirement is the same
+temporary pressure: the scheduler defers the request rather than terminating it, because `unrunnable` is reserved for
+requirements that cannot fit the pool itself. The manager's decision confirms KV capacity only; the scheduler remains
+responsible for batch token, sequence, and runner-workspace limits.
 
 <a id="kv-commit-batch"></a>
 ### `commit_batch(layout) -> None`
