@@ -38,10 +38,9 @@ continuously batches ready steps from multiple generation requests.
 - **Step**: one unit of progress for a generation request. A prefill step consumes a chunk of remaining prompt
   tokens; a decode step consumes exactly one previously sampled token and samples the next. A generation request in
   the decode phase decodes exactly one token per step.
-- **Model call** (one iteration): one `schedule -> ModelRunner.run -> complete` cycle over one batch. The batch is
-  assembled fresh for every call from whatever steps are ready across all generation requests, and requests join and
-  leave between calls without draining the batch (continuous batching). One model call advances multiple generation
-  requests at once; `max_batch_tokens` and `max_batch_seqs` bind per model call.
+- **Model call** (one iteration): one batched forward pass. A fresh batch is assembled from whatever steps are ready
+  across all generation requests, and requests join and leave between calls (continuous batching). One model call
+  advances multiple generation requests at once; `max_batch_tokens` and `max_batch_seqs` bind per model call.
 
 ```text
 generation request r1 (prompt 12, 3 new tokens)    generation request r2 (prompt 4, 4 new tokens)
