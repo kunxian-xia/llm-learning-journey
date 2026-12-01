@@ -8,6 +8,7 @@ not implement them.
 ## Table of contents
 
 - [Scope and invariants](#scope-and-invariants)
+- [Terminology](#terminology)
 - [Shared types](#shared-types)
 - [Scheduler API](#scheduler-api)
   - [`add_request`](#scheduler-add-request)
@@ -40,6 +41,48 @@ been accounted for. The runner and scheduler must validate those limits together
 sequence limits alone cannot guarantee that a forward pass fits GPU memory. A reservation is an accounting claim on the
 KV pool; physical blocks may be assigned as the request progresses. The manager must count both allocated blocks and
 outstanding reservation claims so that the pool cannot be overcommitted.
+
+## Terminology
+
+The serving stack has three nested units of work. A session is built from multiple generation requests. A generation
+request advances one step at a time. A model call continuously batches ready steps from multiple generation requests.
+
+- **Generation request**: the unit the current API exposes. One `TokenizedRequest` from admission to its
+  `FinishedEvent`: prefill the prompt, then decode until a stop token or until `max_new_tokens` is reached. The
+  output limit and the stop check bind per generation request.
+- **Step**: one unit of progress for a generation request. A prefill step consumes a chunk of remaining prompt
+  tokens; a decode step consumes exactly one previously sampled token and samples the next. A generation request in
+  the decode phase decodes exactly one token per step.
+- **Model call** (one iteration): one `schedule -> ModelRunner.run -> complete` cycle over one batch. The batch is
+  assembled fresh for every call from whatever steps are ready across all generation requests — regardless of which
+  session they belong to — and requests join and leave between calls without draining the batch (continuous
+  batching). One model call advances multiple generation requests at once; `max_batch_tokens` and `max_batch_seqs`
+  bind per model call.
+- **Session**: the unit a serving system ultimately targets — one conversation spanning multiple generation requests
+  that share one growing KV history. The current contract does not expose sessions yet; session identity, KV
+  retention between generation requests, and resume are future work.
+
+```text
+session 1 ── "chat with alice"         session 2 ── "chat with bob"
+   ├── generation request g1 (turn 1)      └── generation request g1 (turn 1)
+   └── generation request g2 (turn 2)
+
+each decode step samples exactly one token for its generation request:
+
+   s1.g1 steps:   [d0] [d1] [d2]
+   s1.g2 steps:                 [e0] [e1] ...   (turn 2 submits after turn 1 finishes)
+   s2.g1 steps:        [f0] [f1] [f2] [f3] ...
+
+model calls continuously batch ready steps across sessions:
+
+   model call 1   s1.g1:prefill(prompt)
+   model call 2   s1.g1:decode(d0)    s2.g1:prefill(prompt)
+   model call 3   s1.g1:decode(d1)    s2.g1:decode(f0)
+   model call 4   s1.g1:decode(d2) → finish
+   model call 5   s1.g2:prefill(new)  s2.g1:decode(f1)    ← session 1's turn 2 shares a
+   model call 6   s1.g2:decode(e0)    s2.g1:decode(f2)      call with session 2's turn 1
+   ...
+```
 
 ## Shared types
 
