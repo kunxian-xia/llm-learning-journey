@@ -301,14 +301,15 @@ class Scheduler:
     def _admit(self, entry: _WaitingEntry) -> None:
         request = entry.request
         self.waiting.remove(entry)
-        handle = self.kv.acquire(request)
+        acquired = self.kv.open(request.prompt_token_ids)
         self.running[request.request_id] = RunningRequest(
             request=request,
             phase="prefill",
-            prefill_cursor=0,
+            # tokens already resident in the prefix cache skip (re)prefill
+            prefill_cursor=acquired.matched_tokens,
             generated_token_count=0,
             pending_decode_token_id=None,
-            cache_handle=handle,
+            cache_handle=acquired.handle,
         )
         self._fairness[request.request_id] = _Fairness(arrival=entry.arrival)
 

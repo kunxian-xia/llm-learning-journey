@@ -13,7 +13,7 @@ class CacheHandle:
     """Opaque per-request reservation owned by the KV cache manager.
 
     The scheduler never inspects a handle; it only carries it between manager
-    calls. The manager retains it from :meth:`~infer_runtime.kv_cache.KVCacheManager.acquire`
+    calls. The manager retains it from :meth:`~infer_runtime.kv_cache.KVCacheManager.open`
     until :meth:`~infer_runtime.kv_cache.KVCacheManager.release`.
     """
 
@@ -31,6 +31,14 @@ class KVBatchLayout:
     __slots__ = ()
 
 
+@dataclass(frozen=True)
+class CachedPrefix:
+    """A cache handle minted by `open`, plus the resident prefix it already covers."""
+
+    handle: CacheHandle
+    matched_tokens: int
+
+
 RequestId = str
 Phase = Literal["prefill", "decode"]
 FinishReason = Literal["stop_token", "length", "cancelled", "unrunnable", "error"]
@@ -38,9 +46,12 @@ FinishReason = Literal["stop_token", "length", "cancelled", "unrunnable", "error
 
 @dataclass(frozen=True)
 class SamplingConfig:
-    """Placeholder until the public sampling contract is defined."""
+    """Sampling policy applied by the runner wherever ``sample_next_token`` is set."""
 
-    seed: int = 0
+    temperature: float = 1.0  # 0.0 denotes greedy decoding
+    top_k: int = 0  # keep the k highest-probability tokens; 0 disables
+    top_p: float = 1.0  # nucleus: smallest set with cumulative probability >= top_p; 1.0 disables
+    seed: int = 0  # seeds the per-request sampling RNG for reproducibility
 
 
 @dataclass(frozen=True)

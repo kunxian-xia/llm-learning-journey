@@ -5,6 +5,7 @@ from dataclasses import dataclass, field
 
 from infer_runtime.types import (
     BatchItem,
+    CachedPrefix,
     CacheHandle,
     ItemOutput,
     KVBatchLayout,
@@ -88,10 +89,10 @@ class FakeKVCacheManager:
     def free_blocks(self) -> int:
         return self._free_blocks
 
-    def acquire(self, request: TokenizedRequest) -> CacheHandle:
+    def open(self, token_ids: tuple[int, ...]) -> CachedPrefix:
         handle = CacheHandle()
         self._handles[handle] = _HandleState()
-        return handle
+        return CachedPrefix(handle=handle, matched_tokens=0)
 
     def _item_need(self, item: BatchItem) -> int:
         handle = item.cache_handle

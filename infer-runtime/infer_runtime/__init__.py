@@ -4,6 +4,7 @@ from .kv_cache import KVCacheManager
 from .scheduler import Scheduler
 from .types import (
     BatchItem,
+    CachedPrefix,
     CacheHandle,
     Event,
     FinishedEvent,
@@ -25,6 +26,7 @@ from .types import (
 __all__ = [
     "BatchItem",
     "CacheHandle",
+    "CachedPrefix",
     "Event",
     "FinishReason",
     "FinishedEvent",

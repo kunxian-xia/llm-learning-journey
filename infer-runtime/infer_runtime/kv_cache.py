@@ -7,7 +7,7 @@ opaque to the scheduler.
 
 from typing import Protocol
 
-from .types import BatchItem, CacheHandle, KVBatchLayout, TokenizedRequest
+from .types import BatchItem, CachedPrefix, CacheHandle, KVBatchLayout
 
 
 class KVCacheManager(Protocol):
@@ -23,8 +23,12 @@ class KVCacheManager(Protocol):
         """Number of token slots per KV block."""
         ...
 
-    def acquire(self, request: TokenizedRequest) -> CacheHandle:
-        """Mint the handle owning a newly admitted request's reservation."""
+    def open(self, token_ids: tuple[int, ...]) -> CachedPrefix:
+        """Mint a handle for a new request, pinning any resident prefix blocks.
+
+        ``CachedPrefix.matched_tokens`` reports the block-aligned prefix already
+        resident; prefill items for the request start at that boundary.
+        """
         ...
 
     def estimate_additional_blocks(self, handle: CacheHandle, item: BatchItem) -> int:
