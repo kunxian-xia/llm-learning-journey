@@ -18,6 +18,7 @@ not implement them.
   - [`fail`](#scheduler-fail)
 - [KV cache manager API](#kv-cache-manager-api-used-by-the-scheduler)
   - [`open`](#kv-open)
+  - [`total_blocks` and `block_size`](#kv-pool-geometry)
   - [`estimate_additional_blocks`](#kv-estimate-additional-blocks)
   - [`prepare_batch`](#kv-prepare-batch)
   - [`commit_batch`](#kv-commit-batch)
@@ -117,6 +118,7 @@ class SchedulerConfig:
     max_batch_tokens: int
     max_batch_seqs: int
     max_prefill_chunk_tokens: int
+    max_context_length: int
     max_running_requests: int | None = None
     max_admission_bypasses: int = 8
     max_batch_bypasses: int = 8
@@ -210,8 +212,9 @@ this state, not an entry in the running pool.
 ### `add_request(request) -> None`
 
 Accepts an already tokenized request from the service layer and appends it to the waiting queue. It rejects duplicate
-IDs, empty prompts, invalid output limits, requests exceeding model context, and requests whose maximum KV requirement
-exceeds the entire pool. It does not reserve memory or move the request into the running pool.
+IDs, empty prompts, invalid output limits, requests exceeding model context (`max_context_length`), and requests whose
+maximum KV requirement, computed with the manager's `block_size`, exceeds `total_blocks`. It does not reserve memory
+or move the request into the running pool.
 
 <a id="scheduler-cancel"></a>
 ### `cancel(request_id) -> list[Event]`
@@ -274,6 +277,9 @@ not normal preemption.
 
 ```python
 class KVCacheManager:
+    total_blocks: int
+    block_size: int
+
     def open(self, token_ids: tuple[int, ...]) -> CachedPrefix: ...
     def estimate_additional_blocks(self, handle: CacheHandle, item: BatchItem) -> int: ...
     def prepare_batch(self, items: tuple[BatchItem, ...]) -> KVBatchLayout | None: ...
@@ -297,6 +303,14 @@ The contract mints a fresh handle per generation request today. A session-level 
 across a conversation's turns — would make every later turn a large `matched_tokens` hit, which is the shape
 `open` is designed to support.
 
+<a id="kv-pool-geometry"></a>
+### `total_blocks` and `block_size`
+
+Read-only pool geometry: `total_blocks` is the physical capacity of the KV block pool and `block_size` is the number
+of token slots per block. The scheduler uses them at `add_request` to reject requests whose maximum KV requirement
+exceeds the pool, and alongside `estimate_additional_blocks` to detect items that cannot fit the pool even when
+considered alone.
+
 <a id="kv-estimate-reservation"></a>
 <a id="kv-estimate-additional-blocks"></a>
 ### `estimate_additional_blocks(handle, item) -> int`
@@ -316,8 +330,10 @@ batch and returns the corresponding block tables, write-slot mappings, and conte
 selected batch cannot be prepared with currently available KV capacity; no partial allocation is retained. The
 scheduler may then choose a smaller candidate batch. If even one request's next operation cannot be prepared alone,
 the scheduler marks that request `unrunnable`; capacity pressure caused by combining requests is temporary and must not
-terminate them. The manager's decision confirms KV capacity only; the scheduler remains responsible for batch token,
-sequence, and runner-workspace limits.
+terminate them. A single-item failure caused only by currently free capacity below the item's requirement is the same
+temporary pressure: the scheduler defers the request rather than terminating it, because `unrunnable` is reserved for
+requirements that cannot fit the pool itself. The manager's decision confirms KV capacity only; the scheduler remains
+responsible for batch token, sequence, and runner-workspace limits.
 
 <a id="kv-commit-batch"></a>
 ### `commit_batch(layout) -> None`
