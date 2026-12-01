@@ -7,8 +7,8 @@ not implement them.
 
 ## Table of contents
 
-- [Scope and invariants](#scope-and-invariants)
 - [Terminology](#terminology)
+- [Scope and invariants](#scope-and-invariants)
 - [Shared types](#shared-types)
 - [Scheduler API](#scheduler-api)
   - [`add_request`](#scheduler-add-request)
@@ -26,22 +26,6 @@ not implement them.
 - [Model runner API](#model-runner-api-used-by-the-scheduler)
 - [One-iteration lifecycle](#one-iteration-lifecycle)
 - [Service-facing asynchronous API](#service-facing-asynchronous-api)
-
-## Scope and invariants
-
-The scheduler owns a waiting queue and a running pool. Each running request is in exactly one phase: `PREFILL` or
-`DECODE`. There is one model batch in flight at a time. Normal scheduling does not preempt running requests.
-
-The scheduler selects candidate work from waiting and running requests before asking the KV manager to prepare it.
-The manager confirms and allocates slots for the selected batch's KV writes. It does not reserve the request's entire
-possible generation when the request enters the running pool. A request may remain active between batches while its
-future KV writes are not yet allocated.
-
-The KV block pool is sized after model weights and a worst-case execution workspace for the configured batch limits have
-been accounted for. The runner and scheduler must validate those limits together at initialization; otherwise token and
-sequence limits alone cannot guarantee that a forward pass fits GPU memory. A reservation is an accounting claim on the
-KV pool; physical blocks may be assigned as the request progresses. The manager must count allocated blocks,
-outstanding reservation claims, and unpinned cached blocks so that the pool cannot be overcommitted.
 
 ## Terminology
 
@@ -84,6 +68,22 @@ model calls continuously batch ready steps across sessions:
    model call 6   s1.g2:decode(e0)    s2.g1:decode(f2)      call with session 2's turn 1
    ...
 ```
+
+## Scope and invariants
+
+The scheduler owns a waiting queue and a running pool. Each running request is in exactly one phase: `PREFILL` or
+`DECODE`. There is one model batch in flight at a time. Normal scheduling does not preempt running requests.
+
+The scheduler selects candidate work from waiting and running requests before asking the KV manager to prepare it.
+The manager confirms and allocates slots for the selected batch's KV writes. It does not reserve the request's entire
+possible generation when the request enters the running pool. A request may remain active between batches while its
+future KV writes are not yet allocated.
+
+The KV block pool is sized after model weights and a worst-case execution workspace for the configured batch limits have
+been accounted for. The runner and scheduler must validate those limits together at initialization; otherwise token and
+sequence limits alone cannot guarantee that a forward pass fits GPU memory. A reservation is an accounting claim on the
+KV pool; physical blocks may be assigned as the request progresses. The manager must count allocated blocks,
+outstanding reservation claims, and unpinned cached blocks so that the pool cannot be overcommitted.
 
 ## Shared types
 
