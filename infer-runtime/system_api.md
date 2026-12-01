@@ -17,6 +17,7 @@ not implement them.
   - [`complete`](#scheduler-complete)
   - [`fail`](#scheduler-fail)
 - [KV cache manager API](#kv-cache-manager-api-used-by-the-scheduler)
+  - [`acquire`](#kv-acquire)
   - [`estimate_additional_blocks`](#kv-estimate-additional-blocks)
   - [`prepare_batch`](#kv-prepare-batch)
   - [`commit_batch`](#kv-commit-batch)
@@ -39,8 +40,8 @@ future KV writes are not yet allocated.
 The KV block pool is sized after model weights and a worst-case execution workspace for the configured batch limits have
 been accounted for. The runner and scheduler must validate those limits together at initialization; otherwise token and
 sequence limits alone cannot guarantee that a forward pass fits GPU memory. A reservation is an accounting claim on the
-KV pool; physical blocks may be assigned as the request progresses. The manager must count both allocated blocks and
-outstanding reservation claims so that the pool cannot be overcommitted.
+KV pool; physical blocks may be assigned as the request progresses. The manager must count allocated blocks,
+outstanding reservation claims, and unpinned cached blocks so that the pool cannot be overcommitted.
 
 ## Terminology
 
@@ -160,6 +161,13 @@ class FinishedEvent:
     reason: FinishReason
 
 Event = TokenEvent | FinishedEvent
+
+@dataclass(frozen=True)
+class AcquiredPrefix:
+    """A cache handle minted by `acquire`, plus the resident prefix it already covers."""
+
+    handle: CacheHandle
+    matched_tokens: int
 ```
 
 A prefill item consumes a nonempty chunk of remaining prompt tokens. Only the final prefill chunk has
@@ -217,8 +225,9 @@ The method returns any `FinishedEvent(reason="cancelled")` ready now; an in-flig
 ### `schedule() -> ScheduleResult`
 
 Considers candidate work from both the waiting queue and running pool, applying the admission and batch fairness
-policies. Waiting requests selected for a candidate batch enter the running pool with `phase=PREFILL`; this is a
-request state, not a separate prefill pool. A request skipped because capacity or batch limits prevent its selection
+policies. Waiting requests selected for a candidate batch enter the running pool with `phase=PREFILL` and a cache
+handle acquired via `acquire`, seeded with any resident prefix blocks; this is a request state, not a separate prefill
+pool. A request skipped because capacity or batch limits prevent its selection
 accrues the corresponding bypass count. Once it reaches the configured bound, the scheduler must prioritize it when
 it can be admitted and its next operation can fit. This bounds scheduling opportunities, not wall-clock time.
 
@@ -265,12 +274,24 @@ not normal preemption.
 
 ```python
 class KVCacheManager:
+    def acquire(self, token_ids: tuple[int, ...]) -> AcquiredPrefix: ...
     def estimate_additional_blocks(self, handle: CacheHandle, item: BatchItem) -> int: ...
     def prepare_batch(self, items: tuple[BatchItem, ...]) -> KVBatchLayout | None: ...
     def commit_batch(self, layout: KVBatchLayout) -> None: ...
     def abort_batch(self, layout: KVBatchLayout) -> None: ...
     def release(self, handle: CacheHandle) -> None: ...
 ```
+
+<a id="kv-acquire"></a>
+### `acquire(token_ids) -> AcquiredPrefix`
+
+Mints a cache handle for a new generation request and, in the same atomic step, pins the resident cached blocks that
+cover a block-aligned prefix of `token_ids`. The returned `matched_tokens` tells the scheduler where the prompt
+already resides: prefill items for the request start at that boundary, and a miss yields `matched_tokens` 0 with an
+empty handle. Pinned blocks are refcounted for the handle and cannot be evicted or freed while it holds them; the
+handle starts with no capacity of its own, and `prepare_batch` allocates slots for the uncovered tokens as usual.
+Because the call takes ownership and distorts cache pressure, the scheduler calls it exactly once per request, at
+admission — it is not an advisory lookup.
 
 <a id="kv-estimate-reservation"></a>
 <a id="kv-estimate-additional-blocks"></a>
@@ -309,7 +330,10 @@ Slots written during a failed run must not be exposed as valid history.
 <a id="kv-release"></a>
 ### `release(handle) -> None`
 
-Frees the request's physical KV blocks. The scheduler calls it on completion, cancellation, or failure.
+Releases the handle's blocks back to the manager. Blocks not referenced by any other handle remain in the manager's
+cache, keyed by their token content, as candidates for future `acquire` hits until the manager evicts them under its
+own policy; blocks still referenced by other handles survive unchanged. The scheduler calls `release` on completion,
+cancellation, or failure.
 
 ## Model runner API used by the scheduler
 
