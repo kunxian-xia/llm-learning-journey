@@ -17,7 +17,7 @@ not implement them.
   - [`complete`](#scheduler-complete)
   - [`fail`](#scheduler-fail)
 - [KV cache manager API](#kv-cache-manager-api-used-by-the-scheduler)
-  - [`acquire`](#kv-acquire)
+  - [`open`](#kv-open)
   - [`estimate_additional_blocks`](#kv-estimate-additional-blocks)
   - [`prepare_batch`](#kv-prepare-batch)
   - [`commit_batch`](#kv-commit-batch)
@@ -154,8 +154,8 @@ class FinishedEvent:
 Event = TokenEvent | FinishedEvent
 
 @dataclass(frozen=True)
-class AcquiredPrefix:
-    """A cache handle minted by `acquire`, plus the resident prefix it already covers."""
+class CachedPrefix:
+    """A cache handle minted by `open`, plus the resident prefix it already covers."""
 
     handle: CacheHandle
     matched_tokens: int
@@ -217,7 +217,7 @@ The method returns any `FinishedEvent(reason="cancelled")` ready now; an in-flig
 
 Considers candidate work from both the waiting queue and running pool, applying the admission and batch fairness
 policies. Waiting requests selected for a candidate batch enter the running pool with `phase=PREFILL` and a cache
-handle acquired via `acquire`, seeded with any resident prefix blocks; this is a request state, not a separate prefill
+handle opened via `open`, seeded with any resident prefix blocks; this is a request state, not a separate prefill
 pool. A request skipped because capacity or batch limits prevent its selection
 accrues the corresponding bypass count. Once it reaches the configured bound, the scheduler must prioritize it when
 it can be admitted and its next operation can fit. This bounds scheduling opportunities, not wall-clock time.
@@ -265,7 +265,7 @@ not normal preemption.
 
 ```python
 class KVCacheManager:
-    def acquire(self, token_ids: tuple[int, ...]) -> AcquiredPrefix: ...
+    def open(self, token_ids: tuple[int, ...]) -> CachedPrefix: ...
     def estimate_additional_blocks(self, handle: CacheHandle, item: BatchItem) -> int: ...
     def prepare_batch(self, items: tuple[BatchItem, ...]) -> KVBatchLayout | None: ...
     def commit_batch(self, layout: KVBatchLayout) -> None: ...
@@ -273,8 +273,8 @@ class KVCacheManager:
     def release(self, handle: CacheHandle) -> None: ...
 ```
 
-<a id="kv-acquire"></a>
-### `acquire(token_ids) -> AcquiredPrefix`
+<a id="kv-open"></a>
+### `open(token_ids) -> CachedPrefix`
 
 Mints a cache handle for a new generation request and, in the same atomic step, pins the resident cached blocks that
 cover a block-aligned prefix of `token_ids`. The returned `matched_tokens` tells the scheduler where the prompt
@@ -286,7 +286,7 @@ admission — it is not an advisory lookup.
 
 The contract mints a fresh handle per generation request today. A session-level extension — one handle retained
 across a conversation's turns — would make every later turn a large `matched_tokens` hit, which is the shape
-`acquire` is designed to support.
+`open` is designed to support.
 
 <a id="kv-estimate-reservation"></a>
 <a id="kv-estimate-additional-blocks"></a>
@@ -326,7 +326,7 @@ Slots written during a failed run must not be exposed as valid history.
 ### `release(handle) -> None`
 
 Releases the handle's blocks back to the manager. Blocks not referenced by any other handle remain in the manager's
-cache, keyed by their token content, as candidates for future `acquire` hits until the manager evicts them under its
+cache, keyed by their token content, as candidates for future `open` hits until the manager evicts them under its
 own policy; blocks still referenced by other handles survive unchanged. The scheduler calls `release` on completion,
 cancellation, or failure.
 
