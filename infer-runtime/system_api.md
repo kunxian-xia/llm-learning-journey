@@ -86,6 +86,15 @@ Phase = Literal["prefill", "decode"]
 FinishReason = Literal["stop_token", "length", "cancelled", "unrunnable", "error"]
 
 @dataclass(frozen=True)
+class SamplingConfig:
+    """Sampling policy applied by the runner wherever `sample_next_token` is set."""
+
+    temperature: float = 1.0  # 0.0 denotes greedy decoding
+    top_k: int = 0  # keep the k highest-probability tokens; 0 disables
+    top_p: float = 1.0  # nucleus: smallest set with cumulative probability >= top_p; 1.0 disables
+    seed: int = 0  # seeds the per-request sampling RNG for reproducibility
+
+@dataclass(frozen=True)
 class TokenizedRequest:
     request_id: RequestId
     prompt_token_ids: tuple[int, ...]
@@ -164,8 +173,9 @@ A prefill item consumes a nonempty chunk of remaining prompt tokens. Only the fi
 `sample_next_token=True`; earlier chunks return no token. A decode item consumes exactly one previously sampled token
 that is not yet in KV and has `sample_next_token=True`. After a successful final prefill or decode step, the sampled
 token is streamed and held as the next decode input if generation continues. A terminal sampled token need not be
-written to KV. The service layer owns text decoding; the scheduler emits token IDs and does not decode individual tokens
-into text.
+written to KV. Sampling truncation (top-k, top-p) and temperature shaping run inside the runner before the sampled
+token id is returned; the scheduler sees only the final id. The service layer owns text decoding; the scheduler emits
+token IDs and does not decode individual tokens into text.
 
 `KVBatchLayout` is an opaque runner-facing description of block tables, physical write slots, and lengths or positions.
 The manager owns its physical representation. `RunnerOutput.items` contains exactly one result for each
