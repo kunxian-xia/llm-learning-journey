@@ -7,6 +7,7 @@ not implement them.
 
 ## Table of contents
 
+- [Terminology](#terminology)
 - [Scope and invariants](#scope-and-invariants)
 - [Shared types](#shared-types)
 - [Scheduler API](#scheduler-api)
@@ -16,7 +17,7 @@ not implement them.
   - [`complete`](#scheduler-complete)
   - [`fail`](#scheduler-fail)
 - [KV cache manager API](#kv-cache-manager-api-used-by-the-scheduler)
-  - [`acquire`](#kv-acquire)
+  - [`open`](#kv-open)
   - [`total_blocks` and `block_size`](#kv-pool-geometry)
   - [`estimate_additional_blocks`](#kv-estimate-additional-blocks)
   - [`prepare_batch`](#kv-prepare-batch)
@@ -26,6 +27,38 @@ not implement them.
 - [Model runner API](#model-runner-api-used-by-the-scheduler)
 - [One-iteration lifecycle](#one-iteration-lifecycle)
 - [Service-facing asynchronous API](#service-facing-asynchronous-api)
+
+## Terminology
+
+The serving stack has three nested units of work. A generation request advances one step at a time, and a model call
+continuously batches ready steps from multiple generation requests.
+
+- **Generation request**: the unit the current API exposes. One `TokenizedRequest` from admission to its
+  `FinishedEvent`: prefill the prompt, then decode until a stop token or until `max_new_tokens` is reached. The
+  output limit and the stop check bind per generation request.
+- **Step**: one unit of progress for a generation request. A prefill step consumes a chunk of remaining prompt
+  tokens; a decode step consumes exactly one previously sampled token and samples the next. A generation request in
+  the decode phase decodes exactly one token per step.
+- **Model call** (one iteration): one batched forward pass. A fresh batch is assembled from whatever steps are ready
+  across all generation requests, and requests join and leave between calls (continuous batching). One model call
+  advances multiple generation requests at once; `max_batch_tokens` and `max_batch_seqs` bind per model call.
+
+```text
+generation request r1 (prompt 12, 3 new tokens)    generation request r2 (prompt 4, 4 new tokens)
+
+r1 steps:   prefill(0-4)  prefill(4-8)  prefill(8-12)  [d0]  [d1]  [d2]
+r2 steps:                 prefill(prompt)              [f0]  [f1]  [f2]  [f3]
+
+model calls continuously batch whatever steps are ready:
+
+   model call 1   r1:prefill(0-4)
+   model call 2   r1:prefill(4-8)     r2:prefill(prompt)
+   model call 3   r1:prefill(8-12)    r2:decode(f0)
+   model call 4   r1:decode(d0)       r2:decode(f1)
+   model call 5   r1:decode(d1)       r2:decode(f2)
+   model call 6   r1:decode(d2) → finish   r2:decode(f3) → finish
+   ...
+```
 
 ## Scope and invariants
 
@@ -40,8 +73,8 @@ future KV writes are not yet allocated.
 The KV block pool is sized after model weights and a worst-case execution workspace for the configured batch limits have
 been accounted for. The runner and scheduler must validate those limits together at initialization; otherwise token and
 sequence limits alone cannot guarantee that a forward pass fits GPU memory. A reservation is an accounting claim on the
-KV pool; physical blocks may be assigned as the request progresses. The manager must count both allocated blocks and
-outstanding reservation claims so that the pool cannot be overcommitted.
+KV pool; physical blocks may be assigned as the request progresses. The manager must count allocated blocks,
+outstanding reservation claims, and unpinned cached blocks so that the pool cannot be overcommitted.
 
 ## Shared types
 
@@ -52,6 +85,15 @@ is a unique string.
 RequestId = str
 Phase = Literal["prefill", "decode"]
 FinishReason = Literal["stop_token", "length", "cancelled", "unrunnable", "error"]
+
+@dataclass(frozen=True)
+class SamplingConfig:
+    """Sampling policy applied by the runner wherever `sample_next_token` is set."""
+
+    temperature: float = 1.0  # 0.0 denotes greedy decoding
+    top_k: int = 0  # keep the k highest-probability tokens; 0 disables
+    top_p: float = 1.0  # nucleus: smallest set with cumulative probability >= top_p; 1.0 disables
+    seed: int = 0  # seeds the per-request sampling RNG for reproducibility
 
 @dataclass(frozen=True)
 class TokenizedRequest:
@@ -120,14 +162,22 @@ class FinishedEvent:
     reason: FinishReason
 
 Event = TokenEvent | FinishedEvent
+
+@dataclass(frozen=True)
+class CachedPrefix:
+    """A cache handle minted by `open`, plus the resident prefix it already covers."""
+
+    handle: CacheHandle
+    matched_tokens: int
 ```
 
 A prefill item consumes a nonempty chunk of remaining prompt tokens. Only the final prefill chunk has
 `sample_next_token=True`; earlier chunks return no token. A decode item consumes exactly one previously sampled token
 that is not yet in KV and has `sample_next_token=True`. After a successful final prefill or decode step, the sampled
 token is streamed and held as the next decode input if generation continues. A terminal sampled token need not be
-written to KV. The service layer owns text decoding; the scheduler emits token IDs and does not decode individual tokens
-into text.
+written to KV. Sampling truncation (top-k, top-p) and temperature shaping run inside the runner before the sampled
+token id is returned; the scheduler sees only the final id. The service layer owns text decoding; the scheduler emits
+token IDs and does not decode individual tokens into text.
 
 `KVBatchLayout` is an opaque runner-facing description of block tables, physical write slots, and lengths or positions.
 The manager owns its physical representation. `RunnerOutput.items` contains exactly one result for each
@@ -179,8 +229,8 @@ The method returns any `FinishedEvent(reason="cancelled")` ready now; an in-flig
 
 Considers candidate work from both the waiting queue and running pool, applying the admission and batch fairness
 policies. Waiting requests selected for a candidate batch enter the running pool with `phase=PREFILL` and a cache
-handle minted via `acquire`; this is a request state, not a separate prefill pool. A request skipped because capacity
-or batch limits prevent its selection
+handle opened via `open`, seeded with any resident prefix blocks; this is a request state, not a separate prefill
+pool. A request skipped because capacity or batch limits prevent its selection
 accrues the corresponding bypass count. Once it reaches the configured bound, the scheduler must prioritize it when
 it can be admitted and its next operation can fit. This bounds scheduling opportunities, not wall-clock time.
 
@@ -230,7 +280,7 @@ class KVCacheManager:
     total_blocks: int
     block_size: int
 
-    def acquire(self, request: TokenizedRequest) -> CacheHandle: ...
+    def open(self, token_ids: tuple[int, ...]) -> CachedPrefix: ...
     def estimate_additional_blocks(self, handle: CacheHandle, item: BatchItem) -> int: ...
     def prepare_batch(self, items: tuple[BatchItem, ...]) -> KVBatchLayout | None: ...
     def commit_batch(self, layout: KVBatchLayout) -> None: ...
@@ -238,13 +288,20 @@ class KVCacheManager:
     def release(self, handle: CacheHandle) -> None: ...
 ```
 
-<a id="kv-acquire"></a>
-### `acquire(request) -> CacheHandle`
+<a id="kv-open"></a>
+### `open(token_ids) -> CachedPrefix`
 
-Mints the handle that owns a request's reservation and blocks. The scheduler calls it when a waiting request is
-admitted into the running pool, before the request's first `prepare_batch` or `estimate_additional_blocks` call.
-A new handle carries a zero-block reservation claim and no physical blocks; `prepare_batch` assigns blocks as the
-request progresses. The manager retains the handle until `release` frees it.
+Mints a cache handle for a new generation request and, in the same atomic step, pins the resident cached blocks that
+cover a block-aligned prefix of `token_ids`. The returned `matched_tokens` tells the scheduler where the prompt
+already resides: prefill items for the request start at that boundary, and a miss yields `matched_tokens` 0 with an
+empty handle. Pinned blocks are refcounted for the handle and cannot be evicted or freed while it holds them; the
+handle starts with no capacity of its own, and `prepare_batch` allocates slots for the uncovered tokens as usual.
+Because the call takes ownership and distorts cache pressure, the scheduler calls it exactly once per request, at
+admission — it is not an advisory lookup.
+
+The contract mints a fresh handle per generation request today. A session-level extension — one handle retained
+across a conversation's turns — would make every later turn a large `matched_tokens` hit, which is the shape
+`open` is designed to support.
 
 <a id="kv-pool-geometry"></a>
 ### `total_blocks` and `block_size`
@@ -293,7 +350,10 @@ Slots written during a failed run must not be exposed as valid history.
 <a id="kv-release"></a>
 ### `release(handle) -> None`
 
-Frees the request's physical KV blocks. The scheduler calls it on completion, cancellation, or failure.
+Releases the handle's blocks back to the manager. Blocks not referenced by any other handle remain in the manager's
+cache, keyed by their token content, as candidates for future `open` hits until the manager evicts them under its
+own policy; blocks still referenced by other handles survive unchanged. The scheduler calls `release` on completion,
+cancellation, or failure.
 
 ## Model runner API used by the scheduler
 
