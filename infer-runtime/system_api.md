@@ -29,8 +29,8 @@ not implement them.
 
 ## Terminology
 
-The serving stack has three nested units of work. A session is built from multiple generation requests. A generation
-request advances one step at a time. A model call continuously batches ready steps from multiple generation requests.
+The serving stack has three nested units of work. A generation request advances one step at a time, and a model call
+continuously batches ready steps from multiple generation requests.
 
 - **Generation request**: the unit the current API exposes. One `TokenizedRequest` from admission to its
   `FinishedEvent`: prefill the prompt, then decode until a stop token or until `max_new_tokens` is reached. The
@@ -39,33 +39,24 @@ request advances one step at a time. A model call continuously batches ready ste
   tokens; a decode step consumes exactly one previously sampled token and samples the next. A generation request in
   the decode phase decodes exactly one token per step.
 - **Model call** (one iteration): one `schedule -> ModelRunner.run -> complete` cycle over one batch. The batch is
-  assembled fresh for every call from whatever steps are ready across all generation requests — regardless of which
-  session they belong to — and requests join and leave between calls without draining the batch (continuous
-  batching). One model call advances multiple generation requests at once; `max_batch_tokens` and `max_batch_seqs`
-  bind per model call.
-- **Session**: the unit a serving system ultimately targets — one conversation spanning multiple generation requests
-  that share one growing KV history. The current contract does not expose sessions yet; session identity, KV
-  retention between generation requests, and resume are future work.
+  assembled fresh for every call from whatever steps are ready across all generation requests, and requests join and
+  leave between calls without draining the batch (continuous batching). One model call advances multiple generation
+  requests at once; `max_batch_tokens` and `max_batch_seqs` bind per model call.
 
 ```text
-session 1 ── "chat with alice"         session 2 ── "chat with bob"
-   ├── generation request g1 (turn 1)      └── generation request g1 (turn 1)
-   └── generation request g2 (turn 2)
+generation request r1 (prompt 12, 3 new tokens)    generation request r2 (prompt 4, 4 new tokens)
 
-each decode step samples exactly one token for its generation request:
+r1 steps:   prefill(0-4)  prefill(4-8)  prefill(8-12)  [d0]  [d1]  [d2]
+r2 steps:                 prefill(prompt)              [f0]  [f1]  [f2]  [f3]
 
-   s1.g1 steps:   [d0] [d1] [d2]
-   s1.g2 steps:                 [e0] [e1] ...   (turn 2 submits after turn 1 finishes)
-   s2.g1 steps:        [f0] [f1] [f2] [f3] ...
+model calls continuously batch whatever steps are ready:
 
-model calls continuously batch ready steps across sessions:
-
-   model call 1   s1.g1:prefill(prompt)
-   model call 2   s1.g1:decode(d0)    s2.g1:prefill(prompt)
-   model call 3   s1.g1:decode(d1)    s2.g1:decode(f0)
-   model call 4   s1.g1:decode(d2) → finish
-   model call 5   s1.g2:prefill(new)  s2.g1:decode(f1)    ← session 1's turn 2 shares a
-   model call 6   s1.g2:decode(e0)    s2.g1:decode(f2)      call with session 2's turn 1
+   model call 1   r1:prefill(0-4)
+   model call 2   r1:prefill(4-8)     r2:prefill(prompt)
+   model call 3   r1:prefill(8-12)    r2:decode(f0)
+   model call 4   r1:decode(d0)       r2:decode(f1)
+   model call 5   r1:decode(d1)       r2:decode(f2)
+   model call 6   r1:decode(d2) → finish   r2:decode(f3) → finish
    ...
 ```
 
@@ -292,6 +283,10 @@ empty handle. Pinned blocks are refcounted for the handle and cannot be evicted 
 handle starts with no capacity of its own, and `prepare_batch` allocates slots for the uncovered tokens as usual.
 Because the call takes ownership and distorts cache pressure, the scheduler calls it exactly once per request, at
 admission — it is not an advisory lookup.
+
+The contract mints a fresh handle per generation request today. A session-level extension — one handle retained
+across a conversation's turns — would make every later turn a large `matched_tokens` hit, which is the shape
+`acquire` is designed to support.
 
 <a id="kv-estimate-reservation"></a>
 <a id="kv-estimate-additional-blocks"></a>
