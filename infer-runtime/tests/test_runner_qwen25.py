@@ -144,7 +144,7 @@ def test_decode_continuation_matches_hf_each_step(model, capture):
         expected = hf_next_logits(model, sequence)
         assert int(expected.argmax()) == current
         torch.testing.assert_close(capture["logits"][-1][0], expected, rtol=1e-5, atol=1e-5)
-    assert len(sequence) == 7
+    assert len(sequence) == 6  # three prompt tokens plus three committed decode steps
 
 
 def test_mixed_prefill_and_decode_in_one_batch(model, capture):
