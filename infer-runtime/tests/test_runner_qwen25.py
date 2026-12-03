@@ -88,8 +88,9 @@ def decode_item(handle, token, context_before, request_id, sampling=GREEDY):
 
 
 def hf_next_logits(model: Qwen2ForCausalLM, sequence: list[int]) -> torch.Tensor:
+    device = next(model.parameters()).device
     with torch.inference_mode():
-        return model(torch.tensor([sequence])).logits[0, -1]
+        return model(torch.tensor([sequence], device=device)).logits[0, -1]
 
 
 def test_shared_prefix_batch_matches_hf_and_single_request(model, capture):
@@ -135,7 +136,9 @@ def test_decode_continuation_matches_hf_each_step(model, capture):
 
     sequence = list(prompt)
     for _ in range(3):
-        output = harness.run([decode_item(handle, current, context_before=len(sequence))])
+        output = harness.run([
+            decode_item(handle, current, context_before=len(sequence), request_id="r"),
+        ])
         sequence.append(current)
         current = output.items[0].sampled_token_id
         expected = hf_next_logits(model, sequence)
