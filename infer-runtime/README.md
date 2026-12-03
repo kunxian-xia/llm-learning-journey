@@ -20,6 +20,27 @@ logits = decoder.decode_step(4, cache)
 
 Install the project with its `test` extra and run `pytest` from this directory. The correctness tests initialize a tiny Qwen2 model locally and compare cached logits against uncached Hugging Face forward passes; they do not download checkpoint weights.
 
+## Batched paged runner
+
+`Qwen25ModelRunner` implements the `ModelRunner` contract from `system_api.md` for mixed prefill and
+decode batches. The runner core (`runner/core.py`) knows only about flat token batches, block tables
+and causal masks; a model binds to it through the `DenseModelAdapter` hooks. `Qwen25PagedAdapter`
+binds any full-attention `Qwen2ForCausalLM`, so the same code serves Qwen2.5 0.5B through 7B. The
+runner writes new K/V through the batch's slot mapping and gathers each item's history from its
+block table, so many sequences share one physical KV pool.
+
+```python
+from infer_runtime.runner import Qwen25ModelRunner, make_qwen25_manager
+
+manager = make_qwen25_manager(model, num_blocks=140, block_size=16)
+runner = Qwen25ModelRunner(model, manager)
+output = runner.run(batch)  # a ReadyBatch whose kv_layout came from manager.prepare_batch
+```
+
+Correctness tests build batches by hand (shared system prompts with different user tokens, chunked
+prefills, prefill and decode mixed in one batch) and compare every item against a Hugging Face full
+forward of that item's sequence, alone and batched.
+
 ## Qwen3-Coder MoE adapter
 
 `Qwen3CoderDecoder` accepts an already-loaded `Qwen3MoeForCausalLM` on one device, including the architecture of `Qwen/Qwen3-Coder-30B-A3B-Instruct`. It uses the model's Q/K normalization and routed expert MLPs while maintaining its own full-attention KV cache. It has the same `prefill(input_ids, kv_cache=None)` and `decode_step(new_token, kv_cache)` interface. Sliding-window configurations are rejected.
