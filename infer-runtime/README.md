@@ -22,20 +22,24 @@ Install the project with its `test` extra and run `pytest` from this directory. 
 
 ## Batched paged runner
 
-`Qwen25ModelRunner` implements the `ModelRunner` contract from `system_api.md` for mixed prefill and
-decode batches. The runner core (`runner/core.py`) knows only about flat token batches, block tables
-and causal masks; a model binds to it through the `DenseModelAdapter` hooks. `Qwen25PagedAdapter`
-binds any full-attention `Qwen2ForCausalLM`, so the same code serves Qwen2.5 0.5B through 7B. The
-runner writes new K/V through the batch's slot mapping and gathers each item's history from its
-block table, so many sequences share one physical KV pool.
+`make_qwen25_runner` implements the `ModelRunner` contract from `system_api.md` for mixed prefill
+and decode batches. The design is inverted: the model owns its entire forward pass, and the runner
+core only builds the batch view, samples, and packages output. Layer order, MoE routing, rotary
+math, and the language-model head live in the model; paged KV reads and writes live behind an
+`AttentionBackend`. This keeps model structure out of the runner, so MoE and fused paged-attention
+kernels land without touching the runner core.
 
 ```python
-from infer_runtime.runner import Qwen25ModelRunner, make_qwen25_manager
+from infer_runtime.runner import make_qwen25_runner
 
-manager = make_qwen25_manager(model, num_blocks=140, block_size=16)
-runner = Qwen25ModelRunner(model, manager)
-output = runner.run(batch)  # a ReadyBatch whose kv_layout came from manager.prepare_batch
+runner = make_qwen25_runner(model, num_blocks=140, block_size=16)
+output = runner.run(batch)  # a ReadyBatch whose kv_layout came from runner.manager.prepare_batch
 ```
+
+The seams are `Model.forward(view, attention, placement) -> ForwardResult`, the
+`AttentionBackend` (`write_kv` / `attend`, today the gather+SDPA `ReferenceSDPA`, later a fused
+paged-attention kernel), and `Placement` (tensor/expert-parallel geometry whose `tp_size=1`
+default makes every collective a no-op, so multi-GPU variants stay model-internal).
 
 Correctness tests build batches by hand (shared system prompts with different user tokens, chunked
 prefills, prefill and decode mixed in one batch) and compare every item against a Hugging Face full
