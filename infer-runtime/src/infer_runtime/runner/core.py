@@ -1,10 +1,14 @@
-"""Generic mixed-batch forward for dense decoder models over a paged KV pool.
+"""Inverted runner core: the model owns the forward, the runner owns the batch.
 
-The runner core knows only about flat token batches, block tables, causal masks
-and the KV pool. Everything model-specific — projections, rotary embeddings,
-normalization, the language-model head — lives behind :class:`DenseModelAdapter`.
-``runner/qwen25.py`` binds Hugging Face Qwen2.5 weights to those hooks; other
-full-attention dense models bind by implementing the same hooks.
+The runner builds a :class:`BatchView` from a prepared batch, calls
+``model.forward(view, attention, placement)`` once, samples from the returned
+logits, and packages :class:`~infer_runtime.types.RunnerOutput`. Layer order,
+MoE routing, normalization and rotary math live inside the model; paged KV
+reads and writes live behind the :class:`AttentionBackend` the model calls.
+
+Nothing in this module knows a model family, a layer, or a device count:
+``Placement`` with ``tp_size=1`` makes every collective a no-op, so the
+single-GPU path is the degenerate parallel path, not a branch of it.
 """
 
 from __future__ import annotations
@@ -13,199 +17,117 @@ from dataclasses import dataclass
 from typing import Protocol
 
 import torch
-import torch.nn.functional as F
 
 from ..paged_kv import PagedKVCacheManager, PagedKVLayout
 from ..types import BatchItem, ItemOutput, ReadyBatch, RunnerOutput
+from .placement import Placement
 from .sampling import sample_tokens
 
 
-class DenseModelAdapter(Protocol):
-    """Model-specific hooks the generic runner drives.
+@dataclass(frozen=True)
+class BatchView:
+    """Flat tensors for one mixed prefill/decode batch.
 
-    All tensors are flat over the batch's tokens unless stated otherwise:
-    ``T`` is the total number of new tokens in the batch, ``Hq``/``Hkv`` the
-    query and key-value head counts and ``D`` the head dimension.
+    ``T`` is the total number of new tokens across all ``S`` sequences in the
+    batch; every tensor is flat over that axis unless noted. The model reads
+    ``input_ids``, ``positions`` and ``sample_rows``; attention metadata is
+    consumed through the :class:`AttentionBackend`, not directly.
     """
 
-    num_layers: int
-    num_attention_heads: int
-    num_key_value_heads: int
-    head_dim: int
-    vocab_size: int
-    dtype: torch.dtype
-    device: torch.device
-
-    def embed(self, flat_ids: torch.Tensor) -> torch.Tensor:
-        """[T] token ids -> [T, hidden] embeddings."""
-        ...
-
-    def rope(self, positions: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        """[T] absolute positions -> (cos, sin), each [T, head_dim]."""
-        ...
-
-    def attention_input_norm(self, layer: int, hidden: torch.Tensor) -> torch.Tensor:
-        """[T, hidden] -> normalized input for this layer's attention."""
-        ...
-
-    def project_qkv(
-        self, layer: int, normed: torch.Tensor
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """[T, hidden] -> q [T, Hq*D], k [T, Hkv*D], v [T, Hkv*D]."""
-        ...
-
-    def shape_qk(
-        self, layer: int, q: torch.Tensor, k: torch.Tensor,
-        cos: torch.Tensor, sin: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Apply rotary embedding and any Q/K normalization.
-
-        Receives q [T, Hq, D], k [T, Hkv, D] and per-token cos/sin [T, D];
-        returns the same shapes ready for attention.
-        """
-        ...
-
-    def attention_output(self, layer: int, attended: torch.Tensor) -> torch.Tensor:
-        """[T, Hq*D] attention output per token -> [T, hidden] after o_proj."""
-        ...
-
-    def mlp_output(self, layer: int, hidden: torch.Tensor) -> torch.Tensor:
-        """[T, hidden] -> [T, hidden]; applies the post-attention norm and MLP."""
-        ...
-
-    def final_logits(self, hidden_rows: torch.Tensor) -> torch.Tensor:
-        """[n, hidden] final-layer hidden states -> [n, vocab] logits."""
-        ...
+    input_ids: torch.Tensor    # [T] int64 token ids
+    positions: torch.Tensor    # [T] int64 absolute positions
+    sample_rows: torch.Tensor  # [n] int64 rows whose logits the runner samples
+    slot_mapping: torch.Tensor  # [T] int64 pool row each new token writes
+    block_tables: torch.Tensor  # [S, max_blocks] int32 physical blocks; -1 pads
+    seq_lens: torch.Tensor      # [S] int32 valid KV length once this batch is written
+    query_lens: torch.Tensor    # [S] int32 new tokens per sequence
+    query_start: torch.Tensor   # [S] int64 where each sequence's rows begin in T
 
 
 @dataclass(frozen=True)
-class _ItemView:
-    """Flat-batch coordinates of one ReadyBatch item."""
+class ForwardResult:
+    """Logits for ``sample_rows``, possibly sharded across the TP group.
 
-    request_id: str
-    sample: bool
-    start: int  # context tokens already committed for this sequence
-    new: int  # tokens this item writes
-    tokens: slice  # rows of the flat token axis
-    full_slots: torch.Tensor  # pool rows holding positions [0, start + new)
-
-
-class PagedDenseRunner:
-    """Runs mixed prefill and decode batches against one paged KV pool.
-
-    Implements the ``ModelRunner`` contract from ``system_api.md``: one
-    ``RunnerOutput`` item per ``ReadyBatch`` item, a sampled token only where
-    ``sample_next_token`` is set. The batch's ``kv_layout`` must come from the
-    runner's own :class:`~infer_runtime.paged_kv.PagedKVCacheManager`.
+    ``vocab_shard`` is ``(shard_size, rank)`` when the lm_head is vocab-parallel
+    and ``None`` when the result holds the full vocabulary. The runner samples
+    from shards without gathering when the policy allows it.
     """
 
-    def __init__(self, adapter: DenseModelAdapter, manager: PagedKVCacheManager):
-        if not isinstance(manager, PagedKVCacheManager):
-            raise TypeError("manager must be a PagedKVCacheManager")
+    logits: torch.Tensor
+    vocab_shard: tuple[int, int] | None = None
+
+
+class AttentionBackend(Protocol):
+    """The only kernel seam: paged KV writes and reads for one layer."""
+
+    def write_kv(self, layer: int, k: torch.Tensor, v: torch.Tensor,
+                 slot_mapping: torch.Tensor) -> None:
+        """Write [T, Hkv, D] keys and values into their granted pool slots."""
+        ...
+
+    def attend(self, layer: int, q: torch.Tensor, view: BatchView) -> torch.Tensor:
+        """Attend [T, Hq, D] queries over paged history; return [T, Hq*D]."""
+        ...
+
+
+class Model(Protocol):
+    """A model's entire forward pass over one mixed batch.
+
+    The model owns layer order, MoE routing, rotary math and the language-model
+    head. It calls ``attention.write_kv`` and ``attention.attend`` per
+    attention layer, and returns logits for ``view.sample_rows``. Sharding and
+    collectives are model-internal, expressed through ``placement``.
+    """
+
+    vocab_size: int
+
+    def forward(self, view: BatchView, attention: AttentionBackend,
+                placement: Placement) -> ForwardResult:
+        ...
+
+
+class ModelRunner:
+    """Builds the batch view, runs one forward pass, samples, and packages output.
+
+    Implements the ``ModelRunner`` contract from ``system_api.md``: the batch's
+    ``kv_layout`` must come from the runner's own
+    :class:`~infer_runtime.paged_kv.PagedKVCacheManager`, and one
+    ``RunnerOutput`` item is returned per batch item with a sampled token only
+    where ``sample_next_token`` is set.
+    """
+
+    def __init__(self, model: Model, manager: PagedKVCacheManager, placement: Placement):
         pool = manager.pool
-        if pool.dtype != adapter.dtype or pool.device != adapter.device:
-            raise ValueError("the KV pool must share the model's dtype and device")
-        geometry = pool.geometry
-        if geometry.num_layers != adapter.num_layers:
-            raise ValueError("the KV pool layer count does not match the model")
-        if geometry.num_kv_heads != adapter.num_key_value_heads:
-            raise ValueError("the KV pool head count does not match the model")
-        if geometry.head_dim != adapter.head_dim:
-            raise ValueError("the KV pool head dimension does not match the model")
-        self.adapter = adapter
+        if pool.device != placement.device:
+            raise ValueError("the KV pool must live on this placement rank's device")
+        self.model = model
         self.manager = manager
+        self.placement = placement
+        self._attention: AttentionBackend | None = None
+
+    def attach(self, attention: AttentionBackend) -> None:
+        """Bind the kernel backend the model will call during ``forward``."""
+        self._attention = attention
 
     @torch.inference_mode()
     def run(self, batch: ReadyBatch) -> RunnerOutput:
         items, layout = self._check_batch(batch)
-        adapter = self.adapter
-        pool = self.manager.pool
-        block_size = pool.geometry.block_size
-        device = adapter.device
-
-        flat_ids: list[int] = []
-        views: list[_ItemView] = []
-        token_start = 0
-        offsets = torch.arange(block_size, device=device, dtype=torch.int64)
-        for row, item in enumerate(items):
-            new = len(item.input_ids)
-            start = item.context_length_before
-            length_after = start + new
-            num_blocks = -(-length_after // block_size)
-            table = layout.block_tables[row, :num_blocks].to(torch.int64)
-            full_slots = (table.unsqueeze(1) * block_size + offsets).reshape(-1)[:length_after]
-            views.append(_ItemView(
-                request_id=item.request_id, sample=item.sample_next_token, start=start, new=new,
-                tokens=slice(token_start, token_start + new), full_slots=full_slots,
-            ))
-            flat_ids.extend(item.input_ids)
-            token_start += new
-        total = token_start
-        ids = torch.tensor(flat_ids, dtype=torch.int64, device=device)
-        positions = torch.cat([
-            torch.arange(view.start, view.start + view.new, device=device, dtype=torch.int64)
-            for view in views
-        ])
-
-        hidden = adapter.embed(ids)
-        cos, sin = adapter.rope(positions)
-        q_heads = adapter.num_attention_heads
-        kv_heads = adapter.num_key_value_heads
-        head_dim = adapter.head_dim
-        slot_mapping = layout.slot_mapping
-        for layer in range(adapter.num_layers):
-            normed = adapter.attention_input_norm(layer, hidden)
-            projected_q, projected_k, projected_v = adapter.project_qkv(layer, normed)
-            q = projected_q.view(total, q_heads, head_dim)
-            k = projected_k.view(total, kv_heads, head_dim)
-            v = projected_v.view(total, kv_heads, head_dim)
-            q, k = adapter.shape_qk(layer, q, k, cos, sin)
-
-            # Write this batch's K/V into the granted physical slots, then read
-            # each item's full history (committed blocks plus these writes).
-            pool_k = pool.k[layer].view(-1, kv_heads, head_dim)
-            pool_v = pool.v[layer].view(-1, kv_heads, head_dim)
-            pool_k.index_copy_(0, slot_mapping, k)
-            pool_v.index_copy_(0, slot_mapping, v)
-            attended = torch.empty(total, q_heads * head_dim, dtype=hidden.dtype, device=device)
-            for view in views:
-                out = F.scaled_dot_product_attention(
-                    q[view.tokens].transpose(0, 1).unsqueeze(0),
-                    pool_k.index_select(0, view.full_slots).transpose(0, 1).unsqueeze(0),
-                    pool_v.index_select(0, view.full_slots).transpose(0, 1).unsqueeze(0),
-                    attn_mask=self._item_mask(view, device),
-                    is_causal=view.start == 0 and view.new > 1,
-                    enable_gqa=True,
-                )
-                attended[view.tokens] = out.squeeze(0).transpose(0, 1).reshape(view.new, -1)
-            hidden = hidden + adapter.attention_output(layer, attended)
-            hidden = hidden + adapter.mlp_output(layer, hidden)
-        return self._sample(items, views, hidden)
-
-    @staticmethod
-    def _item_mask(view: _ItemView, device: torch.device) -> torch.Tensor | None:
-        """Causal mask for one item's new tokens over its full history.
-
-        A decode step sees every key, and a fresh prefill can use SDPA's own
-        causal path; only a continuation chunk needs an explicit mask.
-        """
-        if view.new == 1 or view.start == 0:
-            return None
-        key_positions = torch.arange(view.start + view.new, device=device)
-        query_positions = torch.arange(view.start, view.start + view.new, device=device)
-        return key_positions.unsqueeze(0) <= query_positions.unsqueeze(1)
+        if self._attention is None:
+            raise RuntimeError("no attention backend attached")
+        view = build_batch_view(items, layout)
+        result = self.model.forward(view, self._attention, self.placement)
+        return self._sample(items, view, result)
 
     def _sample(
-        self, items: tuple[BatchItem, ...], views: list[_ItemView], hidden: torch.Tensor
+        self, items: tuple[BatchItem, ...], view: BatchView, result: ForwardResult
     ) -> RunnerOutput:
         outputs = [ItemOutput(request_id=item.request_id, sampled_token_id=None) for item in items]
-        rows = [index for index, view in enumerate(views) if view.sample]
+        rows = [index for index, item in enumerate(items) if item.sample_next_token]
         if rows:
-            selected = torch.tensor(
-                [views[index].tokens.stop - 1 for index in rows],
-                dtype=torch.int64, device=hidden.device,
-            )
-            logits = self.adapter.final_logits(hidden.index_select(0, selected))
+            if result.vocab_shard is not None:
+                logits = self.placement.all_gather(result.logits, dim=-1)
+            else:
+                logits = result.logits
             tokens = sample_tokens(
                 logits,
                 [items[index].sampling for index in rows],
@@ -213,7 +135,9 @@ class PagedDenseRunner:
                 [items[index].context_length_before for index in rows],
             )
             for index, token in zip(rows, tokens):
-                outputs[index] = ItemOutput(request_id=items[index].request_id, sampled_token_id=token)
+                outputs[index] = ItemOutput(
+                    request_id=items[index].request_id, sampled_token_id=token
+                )
         return RunnerOutput(items=tuple(outputs))
 
     def _check_batch(self, batch: ReadyBatch) -> tuple[tuple[BatchItem, ...], PagedKVLayout]:
@@ -233,6 +157,36 @@ class PagedDenseRunner:
             raise ValueError("the kv_layout slot mapping does not cover every batch token")
         for item in items:
             for token_id in item.input_ids:
-                if not 0 <= token_id < self.adapter.vocab_size:
+                if not 0 <= token_id < self.model.vocab_size:
                     raise ValueError(f"token id {token_id} is outside the model vocabulary")
         return items, layout
+
+
+def build_batch_view(items: tuple[BatchItem, ...], layout: PagedKVLayout) -> BatchView:
+    """Flatten one prepared batch into model-facing tensors."""
+    device = layout.block_tables.device
+    starts: list[int] = []
+    flat_ids: list[int] = []
+    positions: list[int] = []
+    token_start = 0
+    for item in items:
+        new = len(item.input_ids)
+        starts.append(token_start)
+        flat_ids.extend(item.input_ids)
+        positions.extend(range(item.context_length_before, item.context_length_before + new))
+        token_start += new
+    sample_rows = torch.tensor(
+        [starts[index] + len(items[index].input_ids) - 1
+         for index in range(len(items)) if items[index].sample_next_token],
+        dtype=torch.int64, device=device,
+    )
+    return BatchView(
+        input_ids=torch.tensor(flat_ids, dtype=torch.int64, device=device),
+        positions=torch.tensor(positions, dtype=torch.int64, device=device),
+        sample_rows=sample_rows,
+        slot_mapping=layout.slot_mapping,
+        block_tables=layout.block_tables,
+        seq_lens=layout.seq_lens,
+        query_lens=layout.num_new_tokens,
+        query_start=torch.tensor(starts, dtype=torch.int64, device=device),
+    )

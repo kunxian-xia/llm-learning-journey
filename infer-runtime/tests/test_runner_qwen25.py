@@ -3,8 +3,8 @@
 import infer_runtime.runner.core as core_module
 import pytest
 import torch
-from infer_runtime.paged_kv import KVPoolGeometry, PagedKVCacheManager, allocate_kv_pool
-from infer_runtime.runner import Qwen25ModelRunner, make_qwen25_manager
+from infer_runtime.paged_kv import KVPoolGeometry, allocate_kv_pool
+from infer_runtime.runner import make_qwen25_runner
 from infer_runtime.runner.sampling import sample_tokens as real_sample_tokens
 from infer_runtime.types import BatchItem, ReadyBatch, SamplingConfig
 from transformers import Qwen2Config, Qwen2ForCausalLM
@@ -52,12 +52,12 @@ class Harness:
     def __init__(self, model: Qwen2ForCausalLM, num_blocks: int = 32, block_size: int = 4,
                  device: str = "cpu"):
         self.model = model
-        self.manager = make_qwen25_manager(model, num_blocks=num_blocks, block_size=block_size)
         if device != "cpu":
             parameter = next(model.parameters())
             if parameter.device.type != device:
                 raise ValueError("model must already live on the requested device")
-        self.runner = Qwen25ModelRunner(model, self.manager)
+        self.runner = make_qwen25_runner(model, num_blocks=num_blocks, block_size=block_size)
+        self.manager = self.runner.manager
 
     def open(self, prompt: list[int]):
         return self.manager.open(tuple(prompt)).handle
@@ -269,5 +269,13 @@ def test_runner_requires_matching_pool(model):
     )
     parameter = next(model.parameters())
     pool = allocate_kv_pool(geometry, parameter.device, parameter.dtype)
+    from infer_runtime.runner.qwen25 import validate_qwen25_pool
+
     with pytest.raises(ValueError, match="layer count"):
-        Qwen25ModelRunner(model, PagedKVCacheManager(pool))
+        validate_qwen25_pool(model, pool)
+    pool = allocate_kv_pool(
+        KVPoolGeometry(num_layers=2, num_blocks=8, block_size=4, num_kv_heads=3, head_dim=16),
+        parameter.device, parameter.dtype,
+    )
+    with pytest.raises(ValueError, match="head count"):
+        validate_qwen25_pool(model, pool)
