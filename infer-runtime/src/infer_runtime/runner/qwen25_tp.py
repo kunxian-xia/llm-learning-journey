@@ -93,7 +93,10 @@ class Qwen25TPModel(Qwen25Model):
         super().__init__(model)
         self.q_heads = placement.shard(self.num_attention_heads)[0]
         self.kv_heads = placement.shard(self.num_key_value_heads)[0]
-        if self.head_dim * self.q_heads != model.model.layers[0].self_attn.q_proj.out_features:
+        # Slicing weight.data leaves the module's out_features metadata stale,
+        # so the pre-sharding check reads the actual weight rows.
+        q_rows = model.model.layers[0].self_attn.q_proj.weight.shape[0]
+        if self.head_dim * self.q_heads != q_rows:
             raise ValueError("model does not look pre-sharded for this placement")
 
     def forward(

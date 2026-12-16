@@ -16,6 +16,8 @@ import threading
 
 import pytest
 import torch
+from transformers import Qwen2Config, Qwen2ForCausalLM
+
 from infer_runtime.paged_kv import KVPoolGeometry, PagedKVCacheManager, allocate_kv_pool
 from infer_runtime.runner.attention import ReferenceSDPA
 from infer_runtime.runner.core import ModelRunner
@@ -24,7 +26,6 @@ from infer_runtime.runner.placement import Placement
 from infer_runtime.runner.qwen25 import make_qwen25_runner
 from infer_runtime.runner.qwen25_tp import Qwen25TPModel, shard_qwen25_for_tp
 from infer_runtime.types import BatchItem, ReadyBatch, SamplingConfig
-from transformers import Qwen2Config, Qwen2ForCausalLM
 
 GREEDY = SamplingConfig(temperature=0.0)
 TP_WORLD = 2
@@ -132,8 +133,15 @@ def test_tp2_matches_single_gpu(full_model):
 
     group = MiniTPGroup(TP_WORLD)
     rank_outputs: list[dict] = []
+    rank_errors: list[BaseException] = []
 
     def run_rank(rank: int) -> None:
+        try:
+            _run_rank_body(rank)
+        except Exception as error:  # surfaced in the main thread below
+            rank_errors.append(error)
+
+    def _run_rank_body(rank: int) -> None:
         sharded = copy.deepcopy(full_model)
         shard_qwen25_for_tp(sharded, rank, TP_WORLD)
         placement = Placement(
@@ -159,7 +167,8 @@ def test_tp2_matches_single_gpu(full_model):
     for thread in threads:
         thread.start()
     for thread in threads:
-        thread.join(timeout=120)
+        thread.join(timeout=90)
+    assert not rank_errors, f"a simulated rank failed: {rank_errors}"
     assert not any(thread.is_alive() for thread in threads), "a simulated rank hung"
 
     assert len(rank_outputs) == TP_WORLD
