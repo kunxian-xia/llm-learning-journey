@@ -317,7 +317,9 @@ def test_7b_geometry_chunked_prefill_and_decode_on_cpu(real_model):
     assert output.items[0].sampled_token_id == int(hf_next_logits(real_model, sequence).argmax())
 
     first = output.items[0].sampled_token_id
-    decode = harness.run([decode_item(handle, first, context_before=len(sequence))])
+    decode = harness.run([
+        decode_item(handle, first, context_before=len(sequence), request_id="r"),
+    ])
     follow = sequence + [first]
     assert decode.items[0].sampled_token_id == int(hf_next_logits(real_model, follow).argmax())
 
@@ -325,10 +327,12 @@ def test_7b_geometry_chunked_prefill_and_decode_on_cpu(real_model):
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="no CUDA device")
 def test_7b_geometry_mixed_batch_on_cuda():
     """The same mixed-batch scenario at 7B geometry on the GPU, with longer
-    sequences (64/97 tokens) than CPU can afford."""
+    sequences (64/97 tokens) than CPU can afford. Half precision: the 7B
+    architecture in fp32 random weights (about 28 GiB) exceeds the card.
+    """
     torch.manual_seed(11)
     device = torch.device("cuda")
-    cuda_model = Qwen2ForCausalLM(qwen25_7b_config()).eval().to(device)
+    cuda_model = Qwen2ForCausalLM(qwen25_7b_config()).eval().to(torch.float16).to(device)
     shared = [500 + i for i in range(48)]
     sequences = {
         "a": shared + [101, 202, 303, 404, 505, 606, 707, 808, 909, 1010, 1111, 1222, 1333, 1444,
