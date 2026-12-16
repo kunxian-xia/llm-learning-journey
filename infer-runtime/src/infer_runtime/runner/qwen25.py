@@ -45,12 +45,28 @@ class Qwen25Model:
     def forward(
         self, view: BatchView, attention: AttentionBackend, placement: Placement
     ) -> ForwardResult:
-        # Single-GPU placement: every collective below is a no-op today. A TP
-        # variant overrides the projection sharding and adds all_reduce calls
-        # without changing this method's structure.
-        hidden = self.model.model.embed_tokens(view.input_ids)
-        cos, sin = self._rope(view.positions)
-        cos, sin = cos.unsqueeze(1), sin.unsqueeze(1)  # broadcast over heads
+        """One mixed prefill/decode pass; returns logits for ``view.sample_rows``.
+
+        Shape glossary used throughout, for a batch of S sequences writing T
+        total new tokens (a decode step contributes one token; a prefill chunk
+        contributes its own length): ``Hq``/``Hkv`` are the query and
+        key-value head counts and ``D`` the head dimension.
+
+        - hidden, normed           [T, hidden_size]   one row per new token
+        - view.input_ids, positions [T]              flat, all sequences concatenated
+        - cos, sin                 [T, D]            per-token rotary factors
+        - projected_q              [T, Hq, D]
+        - projected_k, projected_v [T, Hkv, D]
+        - attended                 [T, Hq * D]       flattened attention output
+        - logits                   [n, vocab_size]   n = len(view.sample_rows)
+
+        The single-GPU placement makes every collective a no-op today. A TP
+        variant overrides the projection sharding and adds all_reduce calls
+        without changing this method's structure.
+        """
+        hidden = self.model.model.embed_tokens(view.input_ids)  # [T, hidden_size]
+        cos, sin = self._rope(view.positions)  # each [T, D]
+        cos, sin = cos.unsqueeze(1), sin.unsqueeze(1)  # [T, 1, D]: broadcast over heads
         kv_heads = self.num_key_value_heads
         q_heads = self.num_attention_heads
         head_dim = self.head_dim
@@ -58,26 +74,38 @@ class Qwen25Model:
         for layer_index in range(self.num_layers):
             block = self.model.model.layers[layer_index]
             attention_module = block.self_attn
-            normed = block.input_layernorm(hidden)
+            normed = block.input_layernorm(hidden)  # [T, hidden_size]
+            # Each projection outputs [T, Hq * D] or [T, Hkv * D] and is viewed
+            # back into per-head form: [T, Hq, D] and [T, Hkv, D].
             projected_q = attention_module.q_proj(normed).view(-1, q_heads, head_dim)
             projected_k = attention_module.k_proj(normed).view(-1, kv_heads, head_dim)
             projected_v = attention_module.v_proj(normed).view(-1, kv_heads, head_dim)
             # Qwen2.5 has no Q/K normalization; rotary applies straight to both.
-            rotated_q = projected_q * cos + _rotate_half(projected_q) * sin
-            rotated_k = projected_k * cos + _rotate_half(projected_k) * sin
+            # cos/sin are [T, 1, D], so they broadcast across the head axis.
+            rotated_q = projected_q * cos + _rotate_half(projected_q) * sin  # [T, Hq, D]
+            rotated_k = projected_k * cos + _rotate_half(projected_k) * sin  # [T, Hkv, D]
 
+            # The backend scatters rotated_k/projected_v into the pool at
+            # view.slot_mapping (one pool row per token), then attends rotated_q
+            # over every sequence's full committed history and returns
+            # [T, Hq * D].
             attention.write_kv(layer_index, rotated_k, projected_v, view.slot_mapping)
-            attended = attention.attend(layer_index, rotated_q, view)
-            hidden = hidden + attention_module.o_proj(attended)
+            attended = attention.attend(layer_index, rotated_q, view)  # [T, Hq * D]
+            hidden = hidden + attention_module.o_proj(attended)  # [T, hidden_size]
             hidden = hidden + block.mlp(block.post_attention_layernorm(hidden))
 
-        sampled_hidden = hidden.index_select(0, view.sample_rows)
-        logits = self.model.lm_head(self.model.model.norm(sampled_hidden))
+        # Keep only the rows that will be sampled (the last new token of each
+        # sampling item), then final-norm and project to the vocabulary.
+        sampled_hidden = hidden.index_select(0, view.sample_rows)  # [n, hidden_size]
+        logits = self.model.lm_head(self.model.model.norm(sampled_hidden))  # [n, vocab]
         return ForwardResult(logits=logits)
 
     def _rope(self, positions: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        # The rotary embedding reads only the dtype and device of its first
-        # argument; a scratch tensor keeps the flat-positions interface.
+        """[T] positions -> (cos, sin), each [T, D].
+
+        The rotary embedding reads only the dtype and device of its first
+        argument; a scratch tensor keeps the flat-positions interface.
+        """
         scratch = torch.zeros(
             (1, positions.numel(), self.hidden_size), device=self.device, dtype=self.dtype
         )
