@@ -1,0 +1,143 @@
+"""Tensor-parallel Qwen2.5: this rank's slice of every weight and head.
+
+``Qwen25TPModel`` runs the same layer walk as :class:`Qwen25Model` over a model
+whose weights were already sharded at load time (:func:`shard_qwen25_for_tp`).
+PyTorch ``Linear.weight`` is ``[out_features, in_features]``, so the standard
+TP splits read as follows in torch terms:
+
+- q/k/v_proj: split the **output** features (rows) — each rank owns a slice of
+  attention heads and its projection emits only those heads.
+- o_proj: split the **input** features (columns) — each rank consumes only its
+  attended heads and emits the full hidden size as a partial sum.
+- gate/up_proj: split outputs (rows); down_proj: split inputs (columns). Each
+  MLP block ends in a partial sum.
+- lm_head: split outputs (rows) — each rank returns a vocabulary shard.
+
+Only three places in the forward differ from single GPU — the projections
+produce this rank's head slice, two ``all_reduce`` points combine partial sums
+(after o_proj and after each MLP), and the language-model head returns a vocab
+shard via ``ForwardResult.vocab_shard``. The attention backend, KV writes and
+everything else are the parent's code path.
+"""
+
+from __future__ import annotations
+
+import torch
+from transformers import Qwen2ForCausalLM
+
+from .core import AttentionBackend, BatchView, ForwardResult
+from .placement import Placement
+from .qwen25 import Qwen25Model, _rotate_half
+
+
+def _split_rows(linear: torch.nn.Linear, rank: int, world: int) -> None:
+    """Keep only this rank's output rows of ``weight`` (e.g. its heads)."""
+    weight = linear.weight.data
+    rows, _ = weight.shape
+    if rows % world != 0:
+        raise ValueError(f"cannot split {rows} output features by {world} ranks")
+    step = rows // world
+    linear.weight.data = weight[rank * step:(rank + 1) * step].clone()
+
+
+def _split_cols(linear: torch.nn.Linear, rank: int, world: int) -> None:
+    """Keep only this rank's input columns of ``weight`` (partial-sum layer).
+
+    A bias would be added by every rank, so it must be zeroed on all but one
+    or divided by ``world``; Qwen2.5 projections carry no bias, so this raises
+    rather than silently double-counting one.
+    """
+    if linear.bias is not None:
+        raise ValueError("column-split with bias is not supported by this sharding")
+    weight = linear.weight.data
+    _, cols = weight.shape
+    if cols % world != 0:
+        raise ValueError(f"cannot split {cols} input features by {world} ranks")
+    step = cols // world
+    linear.weight.data = weight[:, rank * step:(rank + 1) * step].clone()
+
+
+def shard_qwen25_for_tp(model: Qwen2ForCausalLM, rank: int, world: int) -> None:
+    """Shard one loaded model's weights in place for TP ``rank`` of ``world``.
+
+    Row splits land on head boundaries because ``head_dim`` divides the slice;
+    q and kv slice at different offsets when their head counts differ. The
+    embedding stays duplicated (the residual stream and norms see the full
+    hidden size on every rank), and only the head is split by vocabulary.
+    """
+    if not 0 <= rank < world:
+        raise ValueError("rank must be within [0, world)")
+    for block in model.model.layers:
+        attention = block.self_attn
+        _split_rows(attention.q_proj, rank, world)
+        _split_rows(attention.k_proj, rank, world)
+        _split_rows(attention.v_proj, rank, world)
+        _split_cols(attention.o_proj, rank, world)
+        _split_rows(block.mlp.gate_proj, rank, world)
+        _split_rows(block.mlp.up_proj, rank, world)
+        _split_cols(block.mlp.down_proj, rank, world)
+    _split_rows(model.lm_head, rank, world)
+
+
+class Qwen25TPModel(Qwen25Model):
+    """Qwen2.5 forward over this rank's tensor-parallel shard.
+
+    Requires a model already sharded by :func:`shard_qwen25_for_tp` and a
+    placement whose ``tp_size`` equals the sharding world. Attention runs on
+    this rank's head slice only; the two partial-sum points (o_proj and each
+    MLP) are combined through ``placement.all_reduce``. The returned logits
+    cover this rank's vocabulary shard only.
+    """
+
+    def __init__(self, model: Qwen2ForCausalLM, placement: Placement):
+        super().__init__(model)
+        self.q_heads = placement.shard(self.num_attention_heads)[0]
+        self.kv_heads = placement.shard(self.num_key_value_heads)[0]
+        if self.head_dim * self.q_heads != model.model.layers[0].self_attn.q_proj.out_features:
+            raise ValueError("model does not look pre-sharded for this placement")
+
+    def forward(
+        self, view: BatchView, attention: AttentionBackend, placement: Placement
+    ) -> ForwardResult:
+        """One mixed batch on this rank's shard; see :meth:`Qwen25Model.forward`.
+
+        Shape glossary (T total new tokens, Hq/Hkv *local* head counts, D head
+        dim, n sampling rows): projections yield [T, Hq*D] and [T, Hkv*D] of
+        local heads; cos/sin stay [T, D] because rotary factors are per token,
+        not per head. o_proj and the MLP each produce a partial [T, hidden]
+        sum combined by ``all_reduce``. The head returns [n, vocab/tp].
+        """
+        hidden = self.model.model.embed_tokens(view.input_ids)  # [T, hidden_size]
+        cos, sin = self._rope(view.positions)  # each [T, D]
+        cos, sin = cos.unsqueeze(1), sin.unsqueeze(1)  # [T, 1, D]: broadcast over heads
+        q_heads = self.q_heads
+        kv_heads = self.kv_heads
+        head_dim = self.head_dim
+
+        for layer_index in range(self.num_layers):
+            block = self.model.model.layers[layer_index]
+            attention_module = block.self_attn
+            normed = block.input_layernorm(hidden)  # [T, hidden_size]
+            # Local heads: [T, Hq_local * D] -> [T, Hq_local, D]; same for KV.
+            projected_q = attention_module.q_proj(normed).view(-1, q_heads, head_dim)
+            projected_k = attention_module.k_proj(normed).view(-1, kv_heads, head_dim)
+            projected_v = attention_module.v_proj(normed).view(-1, kv_heads, head_dim)
+            # Qwen2.5 has no Q/K normalization; rotary applies straight to both.
+            rotated_q = projected_q * cos + _rotate_half(projected_q) * sin  # [T, Hq, D]
+            rotated_k = projected_k * cos + _rotate_half(projected_k) * sin  # [T, Hkv, D]
+
+            # KV writes land in this rank's pool shard at the shared slots.
+            attention.write_kv(layer_index, rotated_k, projected_v, view.slot_mapping)
+            attended = attention.attend(layer_index, rotated_q, view)  # [T, Hq*D]
+            # Column-split o_proj consumed local heads and produced a partial
+            # full-width sum; combine across ranks before the residual add.
+            hidden = hidden + placement.all_reduce(attention_module.o_proj(attended))
+            # gate/up rows then down columns: partial again, combined likewise.
+            mlp = block.mlp(block.post_attention_layernorm(hidden))
+            hidden = hidden + placement.all_reduce(mlp)
+
+        sampled_hidden = hidden.index_select(0, view.sample_rows)  # [n, hidden_size]
+        logits = self.model.lm_head(self.model.model.norm(sampled_hidden))
+        if placement.tp_size > 1:
+            return ForwardResult(logits=logits, vocab_shard=(logits.shape[-1], placement.rank))
+        return ForwardResult(logits=logits)

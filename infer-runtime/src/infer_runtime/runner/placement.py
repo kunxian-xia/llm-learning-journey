@@ -73,17 +73,25 @@ class Placement:
         """Sum across the TP group. A no-op without a process group."""
         if self.process_group is None or self.tp_size == 1:
             return tensor
+        group = self.process_group
+        if hasattr(group, "all_reduce"):
+            # Single-process fakes take this rank's id and do plain tensor math.
+            group.all_reduce(self.rank, tensor)
+            return tensor
         import torch.distributed
 
-        torch.distributed.all_reduce(tensor, group=self.process_group)
+        torch.distributed.all_reduce(tensor, group=group)
         return tensor
 
     def all_gather(self, tensor: torch.Tensor, dim: int) -> torch.Tensor:
         """Join TP shards along ``dim``. A no-op without a process group."""
         if self.process_group is None or self.tp_size == 1:
             return tensor
+        group = self.process_group
+        if hasattr(group, "all_gather"):
+            return group.all_gather(self.rank, tensor, dim)
         import torch.distributed
 
         gathered = [torch.empty_like(tensor) for _ in range(self.tp_size)]
-        torch.distributed.all_gather(gathered, tensor.contiguous(), group=self.process_group)
+        torch.distributed.all_gather(gathered, tensor.contiguous(), group=group)
         return torch.cat(gathered, dim=dim)
