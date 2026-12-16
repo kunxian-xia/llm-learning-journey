@@ -1,4 +1,4 @@
-"""Inverted runner core: the model owns the forward, the runner owns the batch.
+"""Runner core: the model owns its forward, the runner owns the batch.
 
 The runner builds a :class:`BatchView` from a prepared batch, calls
 ``model.forward(view, attention, placement)`` once, samples from the returned

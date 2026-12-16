@@ -1,4 +1,4 @@
-"""Qwen2.5 model for the inverted runner: the whole forward pass lives here.
+"""Qwen2.5 model for the batched runner: the whole forward pass lives here.
 
 The tested layer walk from the earlier hook adapter moved into
 :meth:`Qwen25Model.forward` nearly verbatim: embedding, per-layer norms,

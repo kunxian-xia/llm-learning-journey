@@ -23,7 +23,7 @@ Install the project with its `test` extra and run `pytest` from this directory. 
 ## Batched paged runner
 
 `make_qwen25_runner` implements the `ModelRunner` contract from `system_api.md` for mixed prefill
-and decode batches. The design is inverted: the model owns its entire forward pass, and the runner
+and decode batches. The model owns its entire forward pass, and the runner
 core only builds the batch view, samples, and packages output. Layer order, MoE routing, rotary
 math, and the language-model head live in the model; paged KV reads and writes live behind an
 `AttentionBackend`. This keeps model structure out of the runner, so MoE and fused paged-attention
