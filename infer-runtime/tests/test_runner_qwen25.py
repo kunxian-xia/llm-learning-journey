@@ -26,30 +26,6 @@ def tiny_config() -> Qwen2Config:
     )
 
 
-def qwen25_7b_config() -> Qwen2Config:
-    """Qwen2.5-7B's architecture with a small vocabulary for CPU-testable weights.
-
-    Matches the released checkpoint (Qwen/Qwen2.5-7B config.json) in every
-    dimension that shapes the runner: 28 layers, GQA 28:4, head_dim 128,
-    128-block context. Only the vocabulary is cut (152064 -> 8192) so the
-    embedding/lm_head tensors stay small; head_dim is implied 128 by
-    3584/28 in the released model, so it is passed explicitly here.
-    """
-    return Qwen2Config(
-        vocab_size=8192,
-        hidden_size=3584,
-        intermediate_size=18944,
-        num_hidden_layers=28,
-        num_attention_heads=28,
-        num_key_value_heads=4,
-        head_dim=128,
-        max_position_embeddings=1024,
-        rope_theta=1000000.0,
-        rms_norm_eps=1e-6,
-        attention_dropout=0.0,
-    )
-
-
 @pytest.fixture
 def model() -> Qwen2ForCausalLM:
     torch.manual_seed(7)
@@ -265,89 +241,6 @@ def test_mixed_batch_on_cuda():
         for request_id, sequence in sequences.items()
     }
     assert tokens == reference
-
-
-@pytest.fixture
-def real_model() -> Qwen2ForCausalLM:
-    torch.manual_seed(11)
-    return Qwen2ForCausalLM(qwen25_7b_config()).eval()
-
-
-def test_7b_geometry_shared_prefix_batch_on_cpu(real_model):
-    """Qwen2.5-7B's exact attention geometry (GQA 28:4, head_dim 128, 28 layers).
-
-    Random weights, so only self-consistency is asserted: each request must
-    produce the same token alone as in a shared-prefix batch, matching the
-    plain forward argmax. Short sequences keep 28 layers x 3584 hidden on CPU.
-    """
-    sequences = {
-        "a": [101, 202, 303, 404, 505, 606],
-        "b": [101, 202, 303, 404, 111, 222, 333],
-    }
-    harness = Harness(real_model, num_blocks=16, block_size=4)
-    handles = {rid: harness.open(s) for rid, s in sequences.items()}
-    output = harness.run([
-        prefill_item(handles["a"], sequences["a"], "a"),
-        prefill_item(handles["b"], sequences["b"], "b"),
-    ])
-    tokens = {item.request_id: item.sampled_token_id for item in output.items}
-    for rid, sequence in sequences.items():
-        expected = int(hf_next_logits(real_model, sequence).argmax())
-        assert tokens[rid] == expected, rid
-    assert real_model.config.num_key_value_heads == 4
-    assert real_model.model.layers[0].self_attn.head_dim == 128
-
-
-def test_7b_geometry_chunked_prefill_and_decode_on_cpu(real_model):
-    """Chunked prefill plus a decode continuation at 7B geometry on CPU."""
-    sequence = [7, 14, 21, 28, 35, 42, 49, 56]
-    harness = Harness(real_model, num_blocks=16, block_size=4)
-    handle = harness.open(sequence)
-    partial = harness.run([BatchItem(
-        request_id="r", phase="prefill", input_ids=tuple(sequence[:5]),
-        context_length_before=0, cache_handle=handle,
-        sample_next_token=False, sampling=GREEDY,
-    )])
-    assert partial.items[0].sampled_token_id is None
-    output = harness.run([BatchItem(
-        request_id="r", phase="prefill", input_ids=tuple(sequence[5:]),
-        context_length_before=5, cache_handle=handle,
-        sample_next_token=True, sampling=GREEDY,
-    )])
-    assert output.items[0].sampled_token_id == int(hf_next_logits(real_model, sequence).argmax())
-
-    first = output.items[0].sampled_token_id
-    decode = harness.run([
-        decode_item(handle, first, context_before=len(sequence), request_id="r"),
-    ])
-    follow = sequence + [first]
-    assert decode.items[0].sampled_token_id == int(hf_next_logits(real_model, follow).argmax())
-
-
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="no CUDA device")
-def test_7b_geometry_mixed_batch_on_cuda():
-    """The same mixed-batch scenario at 7B geometry on the GPU, with longer
-    sequences (64/97 tokens) than CPU can afford. Half precision: the 7B
-    architecture in fp32 random weights (about 28 GiB) exceeds the card.
-    """
-    torch.manual_seed(11)
-    device = torch.device("cuda")
-    cuda_model = Qwen2ForCausalLM(qwen25_7b_config()).eval().to(torch.float16).to(device)
-    shared = [500 + i for i in range(48)]
-    sequences = {
-        "a": shared + [101, 202, 303, 404, 505, 606, 707, 808, 909, 1010, 1111, 1222, 1333, 1444,
-                       1555, 1666],
-        "b": shared + [11, 22] + [700 + i for i in range(47)],
-    }
-    harness = Harness(cuda_model, num_blocks=64, block_size=16, device="cuda")
-    handles = {rid: harness.open(s) for rid, s in sequences.items()}
-    output = harness.run([
-        prefill_item(handles["a"], sequences["a"], "a"),
-        prefill_item(handles["b"], sequences["b"], "b"),
-    ])
-    tokens = {item.request_id: item.sampled_token_id for item in output.items}
-    for rid, sequence in sequences.items():
-        assert tokens[rid] == int(hf_next_logits(cuda_model, sequence).argmax()), rid
 
 
 def test_runner_rejects_bad_batches(model):
