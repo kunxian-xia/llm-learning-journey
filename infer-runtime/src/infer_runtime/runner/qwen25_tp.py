@@ -31,13 +31,19 @@ from .qwen25 import Qwen25Model, _rotate_half
 
 
 def _split_rows(linear: torch.nn.Linear, rank: int, world: int) -> None:
-    """Keep only this rank's output rows of ``weight`` (e.g. its heads)."""
+    """Keep only this rank's output rows of ``weight`` (e.g. its heads).
+
+    A bias is per output feature, so it splits by rows with the weight.
+    Qwen2.5 attention carries biases on q/k/v by default; MLPs do not.
+    """
     weight = linear.weight.data
     rows, _ = weight.shape
     if rows % world != 0:
         raise ValueError(f"cannot split {rows} output features by {world} ranks")
     step = rows // world
     linear.weight.data = weight[rank * step:(rank + 1) * step].clone()
+    if linear.bias is not None:
+        linear.bias.data = linear.bias.data[rank * step:(rank + 1) * step].clone()
 
 
 def _split_cols(linear: torch.nn.Linear, rank: int, world: int) -> None:
