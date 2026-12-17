@@ -41,6 +41,12 @@ The seams are `Model.forward(view, attention, placement) -> ForwardResult`, the
 paged-attention kernel), and `Placement` (tensor/expert-parallel geometry whose `tp_size=1`
 default makes every collective a no-op, so multi-GPU variants stay model-internal).
 
+`Qwen25TPModel` adds the tensor-parallel variant on the same seams: weights sharded at load time
+(`shard_qwen25_for_tp`), attention on each rank's head slice, two `all_reduce` points per layer,
+and vocab-sharded logits. It is tested on one GPU with `MiniTPGroup`: two simulated ranks run in
+threads sharing a process, blocking collectives stand in for NCCL, and both ranks must sample
+exactly what the single-GPU runner samples.
+
 Correctness tests build batches by hand (shared system prompts with different user tokens, chunked
 prefills, prefill and decode mixed in one batch) and compare every item against a Hugging Face full
 forward of that item's sequence, alone and batched.
