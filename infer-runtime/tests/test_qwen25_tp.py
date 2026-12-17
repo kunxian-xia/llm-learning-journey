@@ -11,7 +11,6 @@ multi-device pools. What it fully covers: the TP math — slices computed
 independently, recombined correctly.
 """
 
-import copy
 import threading
 
 import pytest
@@ -24,11 +23,7 @@ from infer_runtime.runner.core import ModelRunner
 from infer_runtime.runner.mini_tp import MiniTPGroup
 from infer_runtime.runner.placement import Placement
 from infer_runtime.runner.qwen25 import make_qwen25_runner
-from infer_runtime.runner.qwen25_tp import (
-    Qwen25TPModel,
-    build_tp_shard,
-    shard_qwen25_for_tp,
-)
+from infer_runtime.runner.qwen25_tp import Qwen25TPModel, build_tp_shard
 from infer_runtime.types import BatchItem, ReadyBatch, SamplingConfig
 
 GREEDY = SamplingConfig(temperature=0.0)
@@ -80,17 +75,10 @@ def make_tp_runner(sharded: Qwen2ForCausalLM, placement: Placement,
 def test_tp_sharding_reassembles_full_weights(full_model):
     """Each rank's slices, concatenated, reproduce every full weight exactly.
 
-    ``build_tp_shard`` must produce shards identical to the in-place reducer's,
-    without ever touching the source model — so the source is re-checked for
-    integrity at the end.
+    ``build_tp_shard`` must do this without ever touching the source model —
+    so the source is re-checked for integrity at the end.
     """
     sharded = [build_tp_shard(full_model, rank, TP_WORLD) for rank in range(TP_WORLD)]
-    in_place = copy.deepcopy(full_model)
-    shard_qwen25_for_tp(in_place, 0, TP_WORLD)
-    torch.testing.assert_close(
-        sharded[0].model.layers[0].self_attn.q_proj.weight.data,
-        in_place.model.layers[0].self_attn.q_proj.weight.data,
-    )
 
     for block, blocks_sharded in zip(full_model.model.layers, zip(*(m.model.layers for m in sharded))):
         attention_full = block.self_attn

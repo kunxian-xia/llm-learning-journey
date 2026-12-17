@@ -5,7 +5,7 @@ from .core import AttentionBackend, BatchView, ForwardResult, Model, ModelRunner
 from .mini_tp import MiniTPGroup
 from .placement import Placement
 from .qwen25 import Qwen25Model, make_qwen25_runner
-from .qwen25_tp import Qwen25TPModel, build_tp_shard, shard_qwen25_for_tp
+from .qwen25_tp import Qwen25TPModel, build_tp_shard
 from .sampling import sample_tokens
 
 __all__ = [
@@ -22,5 +22,4 @@ __all__ = [
     "build_tp_shard",
     "make_qwen25_runner",
     "sample_tokens",
-    "shard_qwen25_for_tp",
 ]
