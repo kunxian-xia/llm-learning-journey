@@ -88,6 +88,25 @@ def _move_whole(
     with torch.no_grad():
         for name, parameter in target.named_parameters():
             parameter.data = source.get_parameter(name).data.to(device=device, dtype=dtype)
+    _move_buffers(target, source, device, dtype)
+
+
+def _move_buffers(
+    target: torch.nn.Module, source: torch.nn.Module, device: torch.device, dtype: torch.dtype
+) -> None:
+    """Materialize a module's non-parameter buffers (e.g. rotary inv_freq).
+
+    Meta construction leaves buffers like ``rotary_emb.inv_freq`` empty, and
+    they are never part of ``named_parameters``, so parameter movers miss them.
+    """
+    with torch.no_grad():
+        for name, buffer in target.named_buffers(recurse=True):
+            source_buffer = source.get_buffer(name)
+            new_buffer = source_buffer.to(device=device, dtype=dtype)
+            # Non-persistent buffers must stay non-persistent or they enter the
+            # state dict; register preserves the original flag.
+            persistent = name not in target._non_persistent_buffers_set
+            target.register_buffer(name, new_buffer, persistent=persistent)
 
 
 def build_tp_shard(
@@ -139,6 +158,9 @@ def build_tp_shard(
                     device, dtype)
     _move_whole(shard.model.norm, full_model.model.norm, device, dtype)
     _move_whole(shard.model.embed_tokens, full_model.model.embed_tokens, device, dtype)
+    # The rotary embedding owns non-parameter buffers (inv_freq) that meta
+    # construction leaves empty; copy them from the source explicitly.
+    _move_buffers(shard.model.rotary_emb, full_model.model.rotary_emb, device, dtype)
     weight, bias = _row_slice(full_model.lm_head, rank, world)
     _assign_linear(shard.lm_head, weight, device, dtype, bias)
     return shard.eval()
