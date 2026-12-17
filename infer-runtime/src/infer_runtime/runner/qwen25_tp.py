@@ -70,6 +70,9 @@ def shard_qwen25_for_tp(model: Qwen2ForCausalLM, rank: int, world: int) -> None:
     q and kv slice at different offsets when their head counts differ. The
     embedding stays duplicated (the residual stream and norms see the full
     hidden size on every rank), and only the head is split by vocabulary.
+
+    Destructive: the caller's model loses every full weight. Use
+    :func:`build_tp_shard` to keep the source model intact.
     """
     if not 0 <= rank < world:
         raise ValueError("rank must be within [0, world)")
@@ -83,6 +86,100 @@ def shard_qwen25_for_tp(model: Qwen2ForCausalLM, rank: int, world: int) -> None:
         _split_rows(block.mlp.up_proj, rank, world)
         _split_cols(block.mlp.down_proj, rank, world)
     _split_rows(model.lm_head, rank, world)
+
+
+def _row_slice(linear: torch.nn.Linear, rank: int, world: int) -> torch.Tensor:
+    """This rank's rows of ``linear.weight`` without touching the module."""
+    rows = linear.weight.shape[0]
+    if rows % world != 0:
+        raise ValueError(f"cannot split {rows} output features by {world} ranks")
+    step = rows // world
+    return linear.weight.data[rank * step:(rank + 1) * step]
+
+
+def _col_slice(linear: torch.nn.Linear, rank: int, world: int) -> torch.Tensor:
+    """This rank's columns of ``linear.weight`` without touching the module."""
+    if linear.bias is not None:
+        raise ValueError("column-split with bias is not supported by this sharding")
+    cols = linear.weight.shape[1]
+    if cols % world != 0:
+        raise ValueError(f"cannot split {cols} input features by {world} ranks")
+    step = cols // world
+    return linear.weight.data[:, rank * step:(rank + 1) * step]
+
+
+def _assign(linear: torch.nn.Linear, weight: torch.Tensor, device: torch.device,
+            dtype: torch.dtype) -> None:
+    """Install a sliced weight (and matching bias) into a fresh module."""
+    linear.weight = torch.nn.Parameter(weight.to(device=device, dtype=dtype), requires_grad=False)
+    if linear.bias is not None:
+        linear.bias = torch.nn.Parameter(
+            linear.bias.data.to(device=device, dtype=dtype), requires_grad=False
+        )
+
+
+def build_tp_shard(
+    full_model: Qwen2ForCausalLM, rank: int, world: int,
+    device: torch.device | None = None, dtype: torch.dtype | None = None,
+) -> Qwen2ForCausalLM:
+    """Build rank ``rank``'s TP shard from ``full_model`` without mutating it.
+
+    Constructs a fresh model from the same config, then moves only this rank's
+    slice of each weight to ``device`` (the caller's shard device, or the full
+    model's own when omitted). The source model is only read — every slice is
+    taken from its weights, never overwritten — so one CPU-resident checkpoint
+    can build every rank: each rank pays one ``full/world`` host-to-device
+    transfer and the full weights never exist on the device.
+
+    Peak extra device memory is one shard. Splits match
+    :func:`shard_qwen25_for_tp` exactly, so the two paths produce identical
+    shards; ``build_tp_shard`` is the non-destructive loader and
+    ``shard_qwen25_for_tp`` the in-place reducer for an already-resident model.
+    """
+    if not isinstance(full_model, Qwen2ForCausalLM):
+        raise TypeError("full_model must be a Transformers Qwen2ForCausalLM")
+    if not 0 <= rank < world:
+        raise ValueError("rank must be within [0, world)")
+    parameter = next(full_model.parameters())
+    device = parameter.device if device is None else device
+    dtype = parameter.dtype if dtype is None else dtype
+
+    # Build the shard on the meta device so no throwaway full model is ever
+    # allocated, then materialize only the real parameters below: every tensor
+    # the shard owns is an explicit transfer from the source (slice or whole).
+    with torch.device("meta"):
+        shard = Qwen2ForCausalLM(full_model.config).eval()
+
+    for block, source_block in zip(shard.model.layers, full_model.model.layers):
+        attention, source_attention = block.self_attn, source_block.self_attn
+        _assign(attention.q_proj, _row_slice(source_attention.q_proj, rank, world), device, dtype)
+        _assign(attention.k_proj, _row_slice(source_attention.k_proj, rank, world), device, dtype)
+        _assign(attention.v_proj, _row_slice(source_attention.v_proj, rank, world), device, dtype)
+        _assign(attention.o_proj, _col_slice(source_attention.o_proj, rank, world), device, dtype)
+        _assign(block.mlp.gate_proj, _row_slice(source_block.mlp.gate_proj, rank, world),
+                device, dtype)
+        _assign(block.mlp.up_proj, _row_slice(source_block.mlp.up_proj, rank, world),
+                device, dtype)
+        _assign(block.mlp.down_proj, _col_slice(source_block.mlp.down_proj, rank, world),
+                device, dtype)
+        _move(block.input_layernorm, source_block.input_layernorm, device, dtype)
+        _move(block.post_attention_layernorm, source_block.post_attention_layernorm,
+              device, dtype)
+    _move(shard.model.norm, full_model.model.norm, device, dtype)
+    _move(shard.model.embed_tokens, full_model.model.embed_tokens, device, dtype)
+    _assign(shard.lm_head, _row_slice(full_model.lm_head, rank, world), device, dtype)
+    return shard.eval()
+
+
+def _move(
+    target: torch.nn.Module, source: torch.nn.Module, device: torch.device, dtype: torch.dtype
+) -> None:
+    """Materialize a duplicated (un-sharded) module from meta onto ``device``."""
+    target.to_empty(device=device)
+    with torch.no_grad():
+        for name, parameter in target.named_parameters():
+            source_parameter = source.get_parameter(name)
+            parameter.data = source_parameter.data.to(device=device, dtype=dtype)
 
 
 class Qwen25TPModel(Qwen25Model):
