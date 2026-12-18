@@ -10,7 +10,7 @@ physical slots to write to.
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, fields, replace
 
 import torch
 
@@ -75,6 +75,29 @@ class PagedKVLayout(KVBatchLayout):
     # Python-side bookkeeping for commit and abort; not read by the runner.
     new_lengths: tuple[int, ...]  # tokens written per item
     added_blocks: tuple[tuple[int, ...], ...]  # blocks this layout allocated per item
+
+    def to(self, device: torch.device | str) -> PagedKVLayout:
+        """Move every layout tensor to ``device``, Python bookkeeping untouched.
+
+        ``prepare_batch`` builds the layout on CPU and calls this method to
+        place its tensors on the pool's device before registering the grant.
+        Return this layout if its tensors are already on the target device,
+        or a new layout with the moved tensors.
+        """
+        target = torch.device(device)
+        if all(
+            getattr(self, field.name).device == target
+            for field in fields(self)
+            if isinstance(getattr(self, field.name), torch.Tensor)
+        ):
+            return self
+        return replace(
+            self,
+            block_tables=self.block_tables.to(target),
+            seq_lens=self.seq_lens.to(target),
+            num_new_tokens=self.num_new_tokens.to(target),
+            slot_mapping=self.slot_mapping.to(target),
+        )
 
 
 def map_positions_to_slots(
@@ -183,24 +206,22 @@ class PagedKVCacheManager:
             slots.extend(mapped.tolist())
 
         width = max(len(table) for table in tables)
-        device = self.pool.device
         block_tables = torch.full((len(items), width), -1, dtype=torch.int32)
         for row, table in enumerate(tables):
             block_tables[row, : len(table)] = torch.tensor(table, dtype=torch.int32)
-        block_tables = block_tables.to(device)
         seq_lens = torch.tensor(
             [item.context_length_before + len(item.input_ids) for item in items],
-            dtype=torch.int32, device=device,
+            dtype=torch.int32,
         )
         layout = PagedKVLayout(
             block_tables=block_tables,
             seq_lens=seq_lens,
             num_new_tokens=torch.tensor([len(item.input_ids) for item in items],
-                                        dtype=torch.int32, device=device),
-            slot_mapping=torch.tensor(slots, dtype=torch.int64, device=device),
+                                        dtype=torch.int32),
+            slot_mapping=torch.tensor(slots, dtype=torch.int64),
             new_lengths=tuple(len(item.input_ids) for item in items),
             added_blocks=tuple(added),
-        )
+        ).to(self.pool.device)
         self._in_flight = (layout, tuple(item.cache_handle for item in items))
         return layout
 
