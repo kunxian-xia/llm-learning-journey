@@ -2,13 +2,35 @@
 
 import pytest
 import torch
+
 from infer_runtime.paged_kv import (
     KVPoolGeometry,
     PagedKVCacheManager,
     allocate_kv_pool,
     kv_bytes_per_token,
+    map_positions_to_slots,
 )
 from infer_runtime.types import BatchItem, SamplingConfig
+
+
+def test_map_positions_to_slots_routes_through_block_table():
+    """Position p lives in block p // block_size at offset p % block_size."""
+    block_size = 4
+    # Logical blocks 0..3 map to physical blocks 7, 2, 9, 0 — deliberately
+    # shuffled so a wrong table index cannot look right by accident.
+    table = torch.tensor([7, 2, 9, 0], dtype=torch.int32)
+    positions = torch.arange(10, dtype=torch.int64)
+    slots = map_positions_to_slots(table, positions, block_size)
+    expected = [7 * 4 + 0, 7 * 4 + 1, 7 * 4 + 2, 7 * 4 + 3,
+                2 * 4 + 0, 2 * 4 + 1, 2 * 4 + 2, 2 * 4 + 3,
+                9 * 4 + 0, 9 * 4 + 1]
+    assert slots.tolist() == expected
+    # Non-contiguous positions map independently of each other.
+    sparse = map_positions_to_slots(table, torch.tensor([8, 3, 5]), block_size)
+    assert sparse.tolist() == [9 * 4 + 0, 7 * 4 + 3, 2 * 4 + 1]
+    # Mapping one position past a block boundary never crosses into padding:
+    # only the blocks a position needs are read from the table.
+    assert map_positions_to_slots(table[:1], torch.tensor([3]), block_size).tolist() == [7 * 4 + 3]
 
 
 def make_manager(num_blocks=8, block_size=4, device="cpu"):

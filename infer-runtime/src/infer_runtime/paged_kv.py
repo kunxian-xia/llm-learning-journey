@@ -77,6 +77,26 @@ class PagedKVLayout(KVBatchLayout):
     added_blocks: tuple[tuple[int, ...], ...]  # blocks this layout allocated per item
 
 
+def map_positions_to_slots(
+    block_table: torch.Tensor, positions: torch.Tensor, block_size: int
+) -> torch.Tensor:
+    """Map logical token positions to flat pool slots through a block table.
+
+    ``block_table`` holds a sequence's physical block ids in logical order;
+    ``positions`` are logical positions within the sequence. The flat slot of
+    position ``p`` is ``block_table[p // block_size] * block_size + p % block_size``
+    — i.e. the physical block that owns that logical position, plus the
+    in-block offset. Returns int64 slots with the shape of ``positions``.
+
+    This is the single definition of the logical-to-physical mapping; the
+    manager uses it to build ``slot_mapping`` and the reference backend uses it
+    to gather history. A fused paged-attention kernel performs the same
+    mapping internally, tile by tile.
+    """
+    table = block_table.to(torch.int64)
+    return table[positions // block_size] * block_size + positions % block_size
+
+
 @dataclass
 class _HandleState:
     blocks: list[int]  # block ids in logical order
@@ -156,9 +176,11 @@ class PagedKVCacheManager:
             added.append(granted)
             tables.append(state.blocks)
             start = state.committed_length
-            for offset in range(len(item.input_ids)):
-                position = start + offset
-                slots.append(state.blocks[position // block_size] * block_size + position % block_size)
+            positions = torch.arange(start, start + len(item.input_ids), dtype=torch.int64)
+            mapped = map_positions_to_slots(
+                torch.tensor(state.blocks, dtype=torch.int64), positions, block_size
+            )
+            slots.extend(mapped.tolist())
 
         width = max(len(table) for table in tables)
         device = self.pool.device

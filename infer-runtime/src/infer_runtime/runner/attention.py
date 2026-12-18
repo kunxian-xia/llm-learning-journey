@@ -13,7 +13,7 @@ from __future__ import annotations
 import torch
 import torch.nn.functional as F
 
-from ..paged_kv import KVPool
+from ..paged_kv import KVPool, map_positions_to_slots
 from .core import BatchView
 
 
@@ -22,8 +22,7 @@ class ReferenceSDPA:
 
     def __init__(self, pool: KVPool):
         self.pool = pool
-        block_size = pool.geometry.block_size
-        self._offsets = torch.arange(block_size, device=pool.device, dtype=torch.int64)
+        self._block_size = pool.geometry.block_size
 
     def write_kv(self, layer: int, k: torch.Tensor, v: torch.Tensor,
                  slot_mapping: torch.Tensor) -> None:
@@ -44,7 +43,7 @@ class ReferenceSDPA:
         """
         kv_heads = self.pool.geometry.num_kv_heads
         head_dim = self.pool.geometry.head_dim
-        block_size = self.pool.geometry.block_size
+        block_size = self._block_size
         pool_k = self.pool.k[layer].view(-1, kv_heads, head_dim)
         pool_v = self.pool.v[layer].view(-1, kv_heads, head_dim)
 
@@ -60,24 +59,24 @@ class ReferenceSDPA:
             if history == 0 and new > 1:
                 out = F.scaled_dot_product_attention(
                     query.transpose(0, 1).unsqueeze(0),
-                    _gather_history(pool_k, block_tables[row], history + new, block_size, self._offsets),
-                    _gather_history(pool_v, block_tables[row], history + new, block_size, self._offsets),
+                    _gather_history(pool_k, block_tables[row], history + new, block_size),
+                    _gather_history(pool_v, block_tables[row], history + new, block_size),
                     is_causal=True,
                     enable_gqa=True,
                 ).squeeze(0).transpose(0, 1).reshape(new, -1)
             elif new == 1:
                 out = F.scaled_dot_product_attention(
                     query.transpose(0, 1).unsqueeze(0),
-                    _gather_history(pool_k, block_tables[row], history + 1, block_size, self._offsets),
-                    _gather_history(pool_v, block_tables[row], history + 1, block_size, self._offsets),
+                    _gather_history(pool_k, block_tables[row], history + 1, block_size),
+                    _gather_history(pool_v, block_tables[row], history + 1, block_size),
                     enable_gqa=True,
                 ).squeeze(0).transpose(0, 1).reshape(new, -1)
             else:
                 mask = _continuation_mask(history, new, q.device)
                 out = F.scaled_dot_product_attention(
                     query.transpose(0, 1).unsqueeze(0),
-                    _gather_history(pool_k, block_tables[row], history + new, block_size, self._offsets),
-                    _gather_history(pool_v, block_tables[row], history + new, block_size, self._offsets),
+                    _gather_history(pool_k, block_tables[row], history + new, block_size),
+                    _gather_history(pool_v, block_tables[row], history + new, block_size),
                     attn_mask=mask,
                     enable_gqa=True,
                 ).squeeze(0).transpose(0, 1).reshape(new, -1)
@@ -86,13 +85,17 @@ class ReferenceSDPA:
 
 
 def _gather_history(
-    pool: torch.Tensor, table_row: torch.Tensor, length: int,
-    block_size: int, offsets: torch.Tensor,
+    pool: torch.Tensor, table_row: torch.Tensor, length: int, block_size: int
 ) -> torch.Tensor:
-    """[num_blocks, block_size, Hkv, D] pool -> [1, Hkv, length, D] flat history."""
+    """[num_blocks, block_size, Hkv, D] pool -> [1, Hkv, length, D] flat history.
+
+    Gathers the sequence's first ``length`` logical positions, so the logical
+    positions are simply 0..length-1 and the shared mapping turns them into
+    physical slots via the block table.
+    """
     num_blocks = -(-length // block_size)
-    blocks = table_row[:num_blocks]
-    slots = (blocks.unsqueeze(1) * block_size + offsets).reshape(-1)[:length]
+    positions = torch.arange(length, device=pool.device, dtype=torch.int64)
+    slots = map_positions_to_slots(table_row[:num_blocks], positions, block_size)
     return pool.index_select(0, slots).transpose(0, 1).unsqueeze(0)
 
 
