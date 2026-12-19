@@ -1,11 +1,18 @@
-"""Text-to-text integration coverage for the mixed-batch Qwen2.5 runner."""
+"""Text-to-text integration coverage with a cached Qwen2.5-0.5B checkpoint."""
 
+from pathlib import Path
+
+import pytest
 import torch
+from huggingface_hub import snapshot_download
+from huggingface_hub.errors import LocalEntryNotFoundError
 from infer_runtime.runner import make_qwen25_runner
 from infer_runtime.types import BatchItem, ReadyBatch, SamplingConfig
-from tokenizers import Tokenizer, decoders, models, pre_tokenizers
-from transformers import Qwen2Config, Qwen2ForCausalLM
+from transformers import AutoTokenizer, Qwen2ForCausalLM
 
+
+MODEL_ID = "Qwen/Qwen2.5-0.5B"
+MODEL_REVISION = "060db6499f32faf8b98477b0a26969ef7d8b9987"
 
 PROMPTS = (
     "Name a planet.",
@@ -25,31 +32,23 @@ PROMPTS = (
 
 @torch.inference_mode()
 def test_mixed_batch_from_text_to_text():
-    # A real byte-level tokenizer with a fixed offline vocabulary keeps the test download-free.
-    vocabulary = {symbol: index for index, symbol in enumerate(sorted(pre_tokenizers.ByteLevel.alphabet()))}
-    tokenizer = Tokenizer(models.BPE(vocab=vocabulary, merges=[]))
-    tokenizer.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
-    tokenizer.decoder = decoders.ByteLevel()
-    prompts = [tuple(encoding.ids) for encoding in tokenizer.encode_batch(list(PROMPTS))]
-    assert tokenizer.decode_batch([list(prompt) for prompt in prompts]) == list(PROMPTS)
+    cache_command = f"hf download {MODEL_ID} --revision {MODEL_REVISION}"
+    try:
+        checkpoint = Path(snapshot_download(MODEL_ID, revision=MODEL_REVISION, local_files_only=True))
+    except LocalEntryNotFoundError:
+        pytest.skip(f"Cache the checkpoint with: {cache_command}")
+    if not all((checkpoint / name).is_file() for name in ("config.json", "model.safetensors", "tokenizer.json")):
+        pytest.skip(f"Complete the cached checkpoint with: {cache_command}")
+    tokenizer = AutoTokenizer.from_pretrained(checkpoint, local_files_only=True)
+    model = Qwen2ForCausalLM.from_pretrained(checkpoint, local_files_only=True).eval()
+    input_ids = tokenizer(list(PROMPTS), add_special_tokens=False).input_ids
+    assert tokenizer.batch_decode(input_ids, clean_up_tokenization_spaces=False) == list(PROMPTS)
+    prompts = [tuple(ids) for ids in input_ids]
 
-    chunk_size = 32
+    chunk_size = 16
     max_new_tokens = 3
     block_size = 16
     assert max(map(len, prompts[:4])) <= chunk_size < min(map(len, prompts[4:]))
-    config = Qwen2Config(
-        vocab_size=tokenizer.get_vocab_size(),
-        hidden_size=32,
-        intermediate_size=64,
-        num_hidden_layers=2,
-        num_attention_heads=4,
-        num_key_value_heads=2,
-        max_position_embeddings=max(map(len, prompts)) + max_new_tokens,
-        attention_dropout=0.0,
-    )
-    with torch.random.fork_rng(devices=[]):
-        torch.manual_seed(7)
-        model = Qwen2ForCausalLM(config).eval()
     num_blocks = sum((len(prompt) + max_new_tokens - 1 + block_size - 1) // block_size for prompt in prompts)
     runner = make_qwen25_runner(model, num_blocks=num_blocks, block_size=block_size)
     handles = [runner.manager.open(prompt).handle for prompt in prompts]
@@ -107,6 +106,6 @@ def test_mixed_batch_from_text_to_text():
         expected.append(sequence[len(prompt):])
 
     assert generated == expected
-    text = tokenizer.decode_batch(generated)
+    text = tokenizer.batch_decode(generated, skip_special_tokens=True)
     assert all(text)
-    assert text == [tokenizer.decode(tokens) for tokens in expected]
+    assert text == [tokenizer.decode(tokens, skip_special_tokens=True) for tokens in expected]
