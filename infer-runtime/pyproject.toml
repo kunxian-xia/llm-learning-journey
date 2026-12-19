@@ -17,3 +17,14 @@ where = ["src"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 120
+
+[tool.ruff.lint]
+extend-select = ["UP", "BLE"]
+
+[tool.ruff.lint.per-file-ignores]
+# Simulated TP ranks must capture any thread exception to re-raise it in the
+# main test thread; a bare catch is the mechanism here.
+"tests/test_qwen25_tp.py" = ["BLE001"]
