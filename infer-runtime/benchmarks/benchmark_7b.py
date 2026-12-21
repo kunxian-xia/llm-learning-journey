@@ -1,11 +1,8 @@
-"""Qwen2.5-7B mixed-batch benchmark for the paged runner (single GPU or TP).
+"""Qwen2.5-7B prefill and decode benchmark for the paged runner.
 
-Builds a model with Qwen2.5-7B's exact architecture — the full released
-vocabulary included — but randomly initialized weights. This exercises the real
-serving shapes (28 layers, GQA 28:4, head_dim 128, 152064 vocab) without
-downloading a checkpoint. Random weights make output meaningless as language,
-so the benchmark reports timing and memory, not generation quality; the
-runner-test suite covers correctness at tiny scale.
+Loads a pinned pretrained checkpoint from Hugging Face. The Hub cache reuses
+downloaded weights between runs. The benchmark uses synthetic prompt token IDs
+and reports latency, throughput and KV pool size.
 
 Run from the project directory on a CUDA machine:
 
@@ -31,6 +28,7 @@ import threading
 import time
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 
 import torch
 import torch.distributed as dist
@@ -45,31 +43,11 @@ from infer_runtime.runner import (
     make_qwen25_runner,
 )
 from infer_runtime.types import BatchItem, ReadyBatch, RunnerOutput, SamplingConfig
-from transformers import Qwen2Config, Qwen2ForCausalLM
+from transformers import AutoConfig, Qwen2Config, Qwen2ForCausalLM
 
 
-def qwen25_7b_config(vocab_size: int = 152064) -> Qwen2Config:
-    """Qwen2.5-7B's architecture (Qwen/Qwen2.5-7B config.json).
-
-    Every dimension matches the released checkpoint: 28 layers, 28 attention
-    heads over 4 key-value heads, head_dim 128 (implied 3584/28 in the released
-    model, passed explicitly here), rope_theta 1e6, the full 152064 vocabulary.
-    max_position_embeddings is capped at 4096 to bound the rotary tables; the
-    released model uses 131072.
-    """
-    return Qwen2Config(
-        vocab_size=vocab_size,
-        hidden_size=3584,
-        intermediate_size=18944,
-        num_hidden_layers=28,
-        num_attention_heads=28,
-        num_key_value_heads=4,
-        head_dim=128,
-        max_position_embeddings=4096,
-        rope_theta=1000000.0,
-        rms_norm_eps=1e-6,
-        attention_dropout=0.0,
-    )
+DEFAULT_MODEL = "Qwen/Qwen2.5-7B"
+DEFAULT_REVISION = "d149729398750b98c0af14eb82c78cfe92750796"
 
 
 def make_tp_runner(
@@ -203,8 +181,8 @@ def _validate_tp_divisibility(config: Qwen2Config, tp_size: int, parser: argpars
             parser.error(f"--tp-size {tp_size} does not divide {name} ({dim})")
 
 
-def _make_sequences(vocab: int, batch_size: int, prompt_length: int) -> list[list[int]]:
-    generator = torch.Generator().manual_seed(2026)
+def _make_sequences(vocab: int, batch_size: int, prompt_length: int, seed: int) -> list[list[int]]:
+    generator = torch.Generator().manual_seed(seed)
     return [
         torch.randint(0, vocab, (prompt_length,), generator=generator).tolist()
         for _ in range(batch_size)
@@ -229,7 +207,8 @@ def _report(
 ) -> None:
     pool_bytes = pool_bytes_per_rank * tp_size
     results = {
-        "model": "Qwen2.5-7B architecture (random weights)",
+        "model": args.model,
+        "revision": args.revision,
         "vocab_size": int(config.vocab_size),
         "dtype": args.dtype,
         "gpu": torch.cuda.get_device_name(device),
@@ -255,18 +234,42 @@ def _report(
           f"({results['prefill_ms_per_1k_tokens']} ms/1k tokens)")
     print(f"decode: {results['decode_ms_per_step']:.2f} ms/step "
           f"({results['decode_tokens_per_second']} tokens/s across the batch)")
-    print(json.dumps(results, indent=2))
+    result_json = json.dumps(results, indent=2) + "\n"
+    print(result_json, end="")
+    if args.output_dir is not None:
+        args.output_dir.mkdir(parents=True, exist_ok=True)
+        (args.output_dir / "result.json").write_text(result_json)
+        report = [
+            "<!-- inference-serving-benchmark -->",
+            "### Qwen2.5 paged runner benchmark",
+            "",
+            f"{results['model']} · {results['gpu']} · {args.dtype} · TP {tp_size} ({tp_backend})",
+            f"{args.batch_size} requests × {args.prompt_length} prompt tokens, {args.decode_steps} decode steps.",
+            "",
+            "| Metric | Result |",
+            "| --- | ---: |",
+            f"| Model initialization | {init_seconds:.2f} s |",
+            f"| KV pool | {pool_bytes / 2**30:.2f} GiB |",
+            f"| Prefill | {results['prefill_ms']:.2f} ms |",
+            f"| Decode latency | {results['decode_ms_per_step']:.2f} ms/step |",
+            f"| Aggregate decode throughput | {results['decode_tokens_per_second']:.2f} tokens/s |",
+            "",
+        ]
+        (args.output_dir / "comment.md").write_text("\n".join(report))
 
 
 def main() -> None:
     parser = argparse.ArgumentParser()
+    parser.add_argument("--model", default=DEFAULT_MODEL, help="Hugging Face model ID or local Qwen2 checkpoint.")
+    parser.add_argument("--revision", help="Checkpoint revision. The default model uses a pinned commit.")
     parser.add_argument("--batch-size", type=int, default=8)
     parser.add_argument("--prompt-length", type=int, default=512)
     parser.add_argument("--decode-steps", type=int, default=32)
     parser.add_argument("--kv-blocks", type=int, default=1024)
     parser.add_argument("--block-size", type=int, default=16)
     parser.add_argument("--dtype", choices=["float16", "bfloat16"], default="float16")
-    parser.add_argument("--seed", type=int, default=11)
+    parser.add_argument("--seed", type=int, default=2026, help="Seed for the synthetic prompt token IDs.")
+    parser.add_argument("--output-dir", type=Path, help="Write the JSON results and a Markdown summary here.")
     parser.add_argument(
         "--tp-size", type=int, default=None,
         help="Tensor-parallel world size (defaults to WORLD_SIZE under torchrun, else 1).",
@@ -279,21 +282,29 @@ def main() -> None:
     args = parser.parse_args()
     if not torch.cuda.is_available():
         parser.error("this benchmark requires a CUDA GPU")
+    if args.model == DEFAULT_MODEL and args.revision is None:
+        args.revision = DEFAULT_REVISION
 
     tp_size, tp_backend = _resolve_tp(args, parser)
-    config = qwen25_7b_config()
+    config = AutoConfig.from_pretrained(args.model, revision=args.revision)
+    if not isinstance(config, Qwen2Config):
+        parser.error("the benchmark requires a Qwen2 checkpoint")
     if tp_size > 1:
         _validate_tp_divisibility(config, tp_size, parser)
 
     dtype = getattr(torch, args.dtype)
     sampling = SamplingConfig(temperature=0.0)
-    sequences = _make_sequences(int(config.vocab_size), args.batch_size, args.prompt_length)
+    sequences = _make_sequences(int(config.vocab_size), args.batch_size, args.prompt_length, args.seed)
+
+    def load_model() -> Qwen2ForCausalLM:
+        return Qwen2ForCausalLM.from_pretrained(
+            args.model, revision=args.revision, config=config, dtype=dtype,
+        ).eval()
 
     if tp_size == 1:
-        torch.manual_seed(args.seed)
         device = torch.device("cuda")
         init_start = time.perf_counter()
-        model = Qwen2ForCausalLM(config).eval().to(dtype).to(device)
+        model = load_model().to(device)
         runner = make_qwen25_runner(model, num_blocks=args.kv_blocks, block_size=args.block_size)
         init_seconds = time.perf_counter() - init_start
         prefill_seconds, decode_seconds, _ = run_benchmark_steps(
@@ -306,10 +317,9 @@ def main() -> None:
         return
 
     if tp_backend == "mini":
-        torch.manual_seed(args.seed)
         device = torch.device("cuda")
         init_start = time.perf_counter()
-        full_model = Qwen2ForCausalLM(config).eval().to(dtype)
+        full_model = load_model()
         group = MiniTPGroup(tp_size)
         devices = (device,) * tp_size
         runners = []
@@ -363,9 +373,8 @@ def main() -> None:
         device = torch.device("cuda", local_rank)
         torch.cuda.set_device(device)
 
-        torch.manual_seed(args.seed)
         init_start = time.perf_counter()
-        full_model = Qwen2ForCausalLM(config).eval().to(dtype)
+        full_model = load_model()
         sharded = build_tp_shard(full_model, rank, tp_size, device=device, dtype=dtype)
         del full_model
         placement = Placement(

@@ -77,4 +77,11 @@ The benchmark uses a pinned revision of `QuantTrio/Qwen3-Coder-30B-A3B-Instruct-
 
 ## Benchmark CI
 
-The [inference benchmark workflow](../.github/workflows/inference-benchmark.yml) measures a pinned Qwen2.5-0.5B checkpoint on the self-hosted GPU runner for same-repository PRs. It compares the PR adapter with the base branch adapter on the same runner, and also records Hugging Face cached decoding. While a base branch has no adapter, the Hugging Face path is the reference. For each 128- and 4096-token prompt, a PR fails if median decode time rises by more than 20% or prefill time by more than 30%. Results use fixed token IDs, 32 decode steps, two warmups, five measured runs, and FP16. The workflow posts or updates one PR comment even when the regression gate fails.
+The [inference benchmark workflow](../.github/workflows/inference-benchmark.yml) runs
+[`benchmarks/benchmark_7b.py`](benchmarks/benchmark_7b.py) on one self-hosted CUDA GPU with the pinned pretrained
+`Qwen/Qwen2.5-7B` checkpoint loaded in FP16. The first run downloads the weights to
+`/home/runner/_work/_hf_cache` on the runner's persistent work volume. Later runs load the same revision from disk.
+
+The script times one all-prefill batch of eight synthetic 512-token prompts and 32 all-decode steps. The workflow
+publishes model initialization time, KV pool size, prefill latency, and decode latency and throughput in the job summary,
+a JSON artifact, and a same-repository PR comment. Results are report-only.
