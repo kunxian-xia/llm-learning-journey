@@ -39,6 +39,7 @@ from infer_runtime.runner import (
     Placement,
     Qwen25TPModel,
     ReferenceSDPA,
+    TritonPagedAttention,
     build_tp_shard,
     make_qwen25_runner,
 )
@@ -50,13 +51,23 @@ DEFAULT_MODEL = "Qwen/Qwen2.5-7B"
 DEFAULT_REVISION = "d149729398750b98c0af14eb82c78cfe92750796"
 
 
+def make_attention(pool, backend: str):
+    """Build the attention backend the benchmark was asked to measure."""
+    if backend == "reference":
+        return ReferenceSDPA(pool)
+    if TritonPagedAttention is None:
+        raise SystemExit("triton is not installed in this environment")
+    return TritonPagedAttention(pool)
+
+
 def make_tp_runner(
     sharded: Qwen2ForCausalLM,
     placement: Placement,
     num_blocks: int,
     block_size: int,
+    attention_backend: str,
 ) -> ModelRunner:
-    """Wire one TP rank: local-head KV pool, reference backend, placement."""
+    """Wire one TP rank: local-head KV pool, attention backend, placement."""
     geometry = KVPoolGeometry(
         num_layers=int(sharded.config.num_hidden_layers),
         num_blocks=num_blocks,
@@ -67,7 +78,7 @@ def make_tp_runner(
     parameter = next(sharded.parameters())
     manager = PagedKVCacheManager(allocate_kv_pool(geometry, parameter.device, parameter.dtype))
     runner = ModelRunner(Qwen25TPModel(sharded, placement), manager, placement)
-    runner.attach(ReferenceSDPA(manager.pool))
+    runner.attach(make_attention(manager.pool, attention_backend))
     return runner
 
 
@@ -214,6 +225,7 @@ def _report(
         "gpu": torch.cuda.get_device_name(device),
         "tp_size": tp_size,
         "tp_backend": tp_backend,
+        "attention_backend": args.attention_backend,
         "batch_size": args.batch_size,
         "prompt_length": args.prompt_length,
         "decode_steps": args.decode_steps,
@@ -244,7 +256,9 @@ def _report(
             "### Qwen2.5 paged runner benchmark",
             "",
             f"{results['model']} · {results['gpu']} · {args.dtype} · TP {tp_size} ({tp_backend})",
-            f"{args.batch_size} requests × {args.prompt_length} prompt tokens, {args.decode_steps} decode steps.",
+            f"Attention backend: **{args.attention_backend}**. "
+            f"{args.batch_size} requests × {args.prompt_length} prompt tokens, "
+            f"{args.decode_steps} decode steps.",
             "",
             "| Metric | Result |",
             "| --- | ---: |",
@@ -279,9 +293,15 @@ def main() -> None:
         help="TP collective backend: 'mini' simulates ranks in threads on one GPU, "
              "'nccl' uses torch.distributed under torchrun.",
     )
+    parser.add_argument(
+        "--attention-backend", choices=["reference", "triton"], default="reference",
+        help="Attention backend to measure: the SDPA reference or the fused Triton kernel.",
+    )
     args = parser.parse_args()
     if not torch.cuda.is_available():
         parser.error("this benchmark requires a CUDA GPU")
+    if args.attention_backend == "triton" and TritonPagedAttention is None:
+        parser.error("triton is not installed in this environment")
     if args.model == DEFAULT_MODEL and args.revision is None:
         args.revision = DEFAULT_REVISION
 
@@ -306,6 +326,7 @@ def main() -> None:
         init_start = time.perf_counter()
         model = load_model().to(device)
         runner = make_qwen25_runner(model, num_blocks=args.kv_blocks, block_size=args.block_size)
+        runner.attach(make_attention(runner.manager.pool, args.attention_backend))
         init_seconds = time.perf_counter() - init_start
         prefill_seconds, decode_seconds, _ = run_benchmark_steps(
             runner, sequences, sampling, args.prompt_length, args.decode_steps, device
@@ -328,7 +349,9 @@ def main() -> None:
             placement = Placement(
                 devices=devices, tp_size=tp_size, rank=rank, process_group=group
             )
-            runners.append(make_tp_runner(sharded, placement, args.kv_blocks, args.block_size))
+            runners.append(make_tp_runner(
+                sharded, placement, args.kv_blocks, args.block_size, args.attention_backend
+            ))
         del full_model
         torch.cuda.synchronize(device)
         init_seconds = time.perf_counter() - init_start
@@ -380,7 +403,8 @@ def main() -> None:
         placement = Placement(
             devices=(device,) * tp_size, tp_size=tp_size, rank=rank, process_group=dist.group.WORLD
         )
-        runner = make_tp_runner(sharded, placement, args.kv_blocks, args.block_size)
+        runner = make_tp_runner(sharded, placement, args.kv_blocks, args.block_size,
+                                args.attention_backend)
         torch.cuda.synchronize(device)
         dist.barrier()
         init_seconds = time.perf_counter() - init_start
