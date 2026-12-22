@@ -22,8 +22,6 @@ jobs:
     # runner-vs-HF parity, and simulated tensor parallelism.
     runs-on: ubuntu-latest
     timeout-minutes: 30
-    env:
-      HF_HOME: ${{ runner.temp }}/hf_cache
 
     steps:
       - name: Check out head
