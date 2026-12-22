@@ -1,0 +1,78 @@
+name: Inference tests
+
+on:
+  pull_request:
+    paths:
+      - "infer-runtime/**"
+      - ".github/workflows/infer-tests.yml"
+  push:
+    branches: [master]
+    paths:
+      - "infer-runtime/**"
+      - ".github/workflows/infer-tests.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  pytest:
+    # GPU- and checkpoint-dependent tests self-skip on this CPU runner, so the
+    # whole tree runs: scheduler unit + contract suites, paged KV, sampling,
+    # runner-vs-HF parity, and simulated tensor parallelism.
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Check out head
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+
+      - name: Install uv and Python
+        uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
+        with:
+          python-version: "3.12"
+          enable-cache: true
+
+      - name: Install locked dependencies
+        working-directory: infer-runtime
+        run: uv sync --frozen --extra test
+
+      - name: Run tests
+        working-directory: infer-runtime
+        run: uv run --frozen --no-sync pytest tests -q -ra
+
+  scheduler-e2e:
+    name: Scheduler e2e (GPU)
+    # The self-hosted GPU runner must never execute code from a fork PR.
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: [self-hosted, linux, x64, gpu]
+    timeout-minutes: 30
+    # One GPU box: queue behind the benchmark workflow instead of colliding.
+    concurrency:
+      group: inference-benchmark
+      cancel-in-progress: false
+    env:
+      UV_CACHE_DIR: /home/runner/_work/_uv_cache
+      HF_HOME: /home/runner/_work/_hf_cache
+
+    steps:
+      - name: Check out head
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+
+      - name: Install uv and Python
+        uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
+        with:
+          python-version: "3.12"
+          enable-cache: false
+
+      - name: Install locked dependencies
+        working-directory: infer-runtime
+        run: uv sync --frozen --extra test
+
+      - name: Run the scheduler e2e against Qwen2.5-0.5B-Instruct
+        working-directory: infer-runtime
+        run: uv run --frozen --no-sync pytest tests/e2e/test_contract_scheduler.py -q -ra
