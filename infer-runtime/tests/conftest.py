@@ -1,9 +1,9 @@
-"""Shared scheduler-test machinery: request factories and runner doubles.
+"""Shared scheduler-test machinery: request factories and runner double.
 
 The KV cache manager under test is the real :class:`~infer_runtime.paged_kv.PagedKVCacheManager`
-over a tiny CPU pool. The runner stays a deterministic double because unit tests
-have no model weights to run: ``FakeRunner`` samples sequential token ids so
-finish reasons and token streams are predictable.
+over a tiny CPU pool. The runner stays a deterministic double because tests have no model
+weights to run: ``FakeRunner`` samples sequential token ids so finish reasons and token
+streams are predictable.
 """
 
 import torch
@@ -79,16 +79,6 @@ class FakeRunner:
                 sampled = self.base_token + count - 1
             outputs.append(ItemOutput(request_id=item.request_id, sampled_token_id=sampled))
         return RunnerOutput(items=tuple(outputs))
-
-
-class FailingRunner:
-    """Runner whose ``run`` always raises, for exercising the failure path."""
-
-    def __init__(self, message: str = "runner exploded") -> None:
-        self.message = message
-
-    def run(self, batch: ReadyBatch) -> RunnerOutput:
-        raise RuntimeError(self.message)
 
 
 def drive(scheduler, runner, max_iterations: int = 200) -> list[object]:

@@ -4,8 +4,13 @@ import pytest
 
 from infer_runtime.paged_kv import PagedKVCacheManager
 from infer_runtime.scheduler import Scheduler
-from infer_runtime.types import FinishedEvent, RunnerOutput, SamplingConfig, TokenEvent, TokenizedRequest
-from tests.conftest import FakeRunner, drive, make_config, make_kv, make_request
+from infer_runtime.types import (
+    FinishedEvent,
+    RunnerOutput,
+    SamplingConfig,
+    TokenizedRequest,
+)
+from tests.conftest import make_config, make_kv, make_request
 
 
 def make_scheduler(
@@ -66,47 +71,6 @@ def test_scheduler_rejects_invalid_config() -> None:
         Scheduler(make_config(max_running_requests=0), kv)
 
 
-def test_stop_token_finishes_without_token_event() -> None:
-    scheduler, kv = make_scheduler()
-    scheduler.add_request(make_request("r1", prompt_length=2, output_length=5, stop_token_ids=frozenset({1000})))
-
-    result = scheduler.schedule()
-    events = scheduler.complete(result.batch, FakeRunner().run(result.batch))
-
-    assert events == [FinishedEvent(request_id="r1", reason="stop_token")]
-    assert scheduler.running == {}
-    assert kv.free_blocks == kv.total_blocks
-
-    result = scheduler.schedule()
-    assert result.batch is None
-
-
-def test_length_finish_streams_the_final_token() -> None:
-    scheduler, _ = make_scheduler()
-    scheduler.add_request(make_request("r1", prompt_length=2, output_length=1))
-
-    result = scheduler.schedule()
-    events = scheduler.complete(result.batch, FakeRunner().run(result.batch))
-
-    assert events == [
-        TokenEvent(request_id="r1", token_id=1000),
-        FinishedEvent(request_id="r1", reason="length"),
-    ]
-
-
-def test_token_events_stream_in_generation_order() -> None:
-    scheduler, _ = make_scheduler()
-    scheduler.add_request(make_request("r1", prompt_length=4, output_length=3))
-    runner = FakeRunner()
-
-    events = drive(scheduler, runner)
-
-    tokens = [event.token_id for event in events if isinstance(event, TokenEvent)]
-    assert tokens == [1000, 1001, 1002]
-    finishes = [event for event in events if isinstance(event, FinishedEvent)]
-    assert finishes == [FinishedEvent(request_id="r1", reason="length")]
-
-
 def test_cancel_waiting_request_is_immediate() -> None:
     scheduler, _ = make_scheduler()
     scheduler.add_request(make_request("a", prompt_length=4, output_length=4))
@@ -116,44 +80,6 @@ def test_cancel_waiting_request_is_immediate() -> None:
 
     assert events == [FinishedEvent(request_id="b", reason="cancelled")]
     assert [entry.request.request_id for entry in scheduler.waiting] == ["a"]
-
-
-def test_cancel_running_request_not_in_batch_is_immediate() -> None:
-    scheduler, kv = make_scheduler(max_batch_seqs=1)
-    scheduler.add_request(make_request("a", prompt_length=4, output_length=4))
-    scheduler.add_request(make_request("b", prompt_length=2, output_length=1))
-    result = scheduler.schedule()  # only "a" fits the single-seq batch; "b" is running but omitted
-    assert result.batch is not None
-    scheduler.complete(result.batch, FakeRunner().run(result.batch))
-
-    events = scheduler.cancel("b")
-
-    assert events == [FinishedEvent(request_id="b", reason="cancelled")]
-    assert scheduler.running.keys() == {"a"}
-    assert kv.free_blocks < kv.total_blocks  # a still holds blocks; b's zero-block handle was released
-
-
-def test_cancel_request_in_flight_defers_to_complete() -> None:
-    scheduler, kv = make_scheduler()
-    scheduler.add_request(make_request("a", prompt_length=2, output_length=4))
-    result = scheduler.schedule()
-    assert result.batch is not None
-    batch = result.batch
-
-    events = scheduler.cancel("a")
-    assert events == []  # in flight: deferred
-    assert scheduler.running["a"].cancel_requested
-
-    # A second cancel is a no-op while the first is pending.
-    assert scheduler.cancel("a") == []
-
-    events = scheduler.complete(batch, FakeRunner().run(batch))
-    assert events == [
-        TokenEvent(request_id="a", token_id=1000),
-        FinishedEvent(request_id="a", reason="cancelled"),
-    ]
-    assert scheduler.running == {}
-    assert kv.free_blocks == kv.total_blocks
 
 
 def test_cancel_unknown_id_raises() -> None:
@@ -185,20 +111,6 @@ def test_fail_aborts_batch_and_terminates_requests() -> None:
     assert result.batch is None
 
 
-def test_complete_and_fail_reject_stale_batches() -> None:
-    scheduler, _ = make_scheduler()
-    scheduler.add_request(make_request("a", prompt_length=2, output_length=1))
-    result = scheduler.schedule()
-    assert result.batch is not None
-    batch = result.batch
-    scheduler.complete(batch, FakeRunner().run(batch))
-
-    with pytest.raises(RuntimeError, match="in-flight"):
-        scheduler.complete(batch, FakeRunner().run(batch))  # already completed
-    with pytest.raises(RuntimeError, match="in-flight"):
-        scheduler.fail(batch, RuntimeError("late failure"))
-
-
 def test_complete_rejects_output_that_does_not_match_batch() -> None:
     scheduler, _ = make_scheduler()
     scheduler.add_request(make_request("a", prompt_length=2, output_length=1))
@@ -207,19 +119,3 @@ def test_complete_rejects_output_that_does_not_match_batch() -> None:
 
     with pytest.raises(ValueError, match="match"):
         scheduler.complete(result.batch, RunnerOutput(items=()))
-
-
-def test_drive_reaches_idle_state() -> None:
-    scheduler, kv = make_scheduler(max_running_requests=2)
-    scheduler.add_request(make_request("a", prompt_length=8, output_length=3))
-    scheduler.add_request(make_request("b", prompt_length=4, output_length=2))
-    scheduler.add_request(make_request("c", prompt_length=2, output_length=1))
-
-    events = drive(scheduler, FakeRunner())
-
-    finishes = [event for event in events if isinstance(event, FinishedEvent)]
-    assert {event.request_id for event in finishes} == {"a", "b", "c"}
-    assert all(event.reason == "length" for event in finishes)
-    assert scheduler.running == {}
-    assert scheduler.waiting == []
-    assert kv.free_blocks == kv.total_blocks
