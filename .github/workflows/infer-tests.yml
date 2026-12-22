@@ -1,0 +1,46 @@
+name: Inference tests
+
+on:
+  pull_request:
+    paths:
+      - "infer-runtime/**"
+      - ".github/workflows/infer-tests.yml"
+  push:
+    branches: [master]
+    paths:
+      - "infer-runtime/**"
+      - ".github/workflows/infer-tests.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  pytest:
+    # GPU- and checkpoint-dependent tests self-skip on this CPU runner, so the
+    # whole tree runs: scheduler unit + contract suites, paged KV, sampling,
+    # runner-vs-HF parity, and simulated tensor parallelism.
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      HF_HOME: ${{ runner.temp }}/hf_cache
+
+    steps:
+      - name: Check out head
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+
+      - name: Install uv and Python
+        uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
+        with:
+          python-version: "3.12"
+          enable-cache: true
+
+      - name: Install locked dependencies
+        working-directory: infer-runtime
+        run: uv sync --frozen --extra test
+
+      - name: Run tests
+        working-directory: infer-runtime
+        run: uv run --frozen --no-sync pytest tests -q -ra
