@@ -55,10 +55,15 @@ jobs:
         run: |
           set -euo pipefail
           nvidia-smi
-          uv run --frozen --no-sync python benchmarks/benchmark_7b.py \
-            --tp-size 1 \
-            --output-dir "$RUNNER_TEMP/inference-benchmark"
-          cat "$RUNNER_TEMP/inference-benchmark/comment.md" >> "$GITHUB_STEP_SUMMARY"
+          for backend in reference triton; do
+            echo "::group::attention backend: $backend"
+            uv run --frozen --no-sync python benchmarks/benchmark_7b.py \
+              --tp-size 1 \
+              --attention-backend "$backend" \
+              --output-dir "$RUNNER_TEMP/inference-benchmark/$backend"
+            echo "::endgroup::"
+            cat "$RUNNER_TEMP/inference-benchmark/$backend/comment.md" >> "$GITHUB_STEP_SUMMARY"
+          done
 
       - name: Upload benchmark result
         if: steps.run.outcome == 'success'
@@ -87,8 +92,19 @@ jobs:
         with:
           script: |
             const fs = require('fs');
-            const body = fs.readFileSync('result/comment.md', 'utf8');
             const marker = '<!-- inference-serving-benchmark -->';
+            const readComments = (dir) => fs.readdirSync(dir, { withFileTypes: true })
+              .flatMap((entry) => {
+                const path = `${dir}/${entry.name}`;
+                if (entry.isDirectory()) return readComments(path);
+                return entry.name === 'comment.md' ? [fs.readFileSync(path, 'utf8')] : [];
+              })
+              .sort();
+            const reports = readComments('result');
+            if (!reports.length) throw new Error('no comment.md in the benchmark artifact');
+            const body = [marker]
+              .concat(reports.map((text) => text.replace(marker, '').trim()))
+              .join('\n\n');
             const { owner, repo } = context.repo;
             const issue_number = context.issue.number;
             const comments = await github.paginate(github.rest.issues.listComments, {
