@@ -5,7 +5,7 @@ These mirror the ``Shared types`` section of ``system_api.md``.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Literal
 
 
@@ -95,6 +95,8 @@ class BatchItem:
     context_length_before: int
     cache_handle: CacheHandle
     sample_next_token: bool
+    # Sampling policy for this step; the runner reads it where `sample_next_token` is set.
+    sampling: SamplingConfig = field(default_factory=SamplingConfig)
 
 
 @dataclass(frozen=True)
