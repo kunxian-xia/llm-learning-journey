@@ -78,11 +78,7 @@ def _paged_attention_kernel(
     # Online softmax state, one entry per query row: m is the running max of
     # all scores seen so far (so every exp() argument stays <= 0 and cannot
     # overflow), l is the running softmax denominator and o the running
-    # numerator. The final attention output of each row is simply o / l, so
-    # l and o stream the two passes of an offline softmax (max, then the sum)
-    # into a single sweep over the KV tiles: each score is used once and then
-    # discarded, which is what lets the pool be read through the block table
-    # tile by tile instead of being gathered into a contiguous buffer.
+    # numerator. The final attention output of each row is simply o / l.
     m = tl.full((BLOCK_M,), float("-inf"), dtype=tl.float32)
     l = tl.zeros((BLOCK_M,), dtype=tl.float32)
     o = tl.zeros((BLOCK_M, HEAD_DIM), dtype=tl.float32)
