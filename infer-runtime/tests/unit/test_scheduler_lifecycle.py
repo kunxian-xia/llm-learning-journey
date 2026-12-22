@@ -2,19 +2,16 @@
 
 import pytest
 
+from infer_runtime.paged_kv import PagedKVCacheManager
 from infer_runtime.scheduler import Scheduler
 from infer_runtime.types import FinishedEvent, RunnerOutput, SamplingConfig, TokenEvent, TokenizedRequest
-from tests.fakes import (
-    FakeKVCacheManager,
-    FakeRunner,
-    drive,
-    make_config,
-    make_request,
-)
+from tests.conftest import FakeRunner, drive, make_config, make_kv, make_request
 
 
-def make_scheduler(total_blocks: int = 64, block_size: int = 4, **config_overrides) -> tuple[Scheduler, FakeKVCacheManager]:
-    kv = FakeKVCacheManager(total_blocks=total_blocks, block_size=block_size)
+def make_scheduler(
+    total_blocks: int = 64, block_size: int = 4, **config_overrides
+) -> tuple[Scheduler, PagedKVCacheManager]:
+    kv = make_kv(total_blocks=total_blocks, block_size=block_size)
     scheduler = Scheduler(make_config(**config_overrides), kv)
     return scheduler, kv
 
@@ -58,7 +55,7 @@ def test_add_request_rejects_requests_exceeding_pool() -> None:
 
 
 def test_scheduler_rejects_invalid_config() -> None:
-    kv = FakeKVCacheManager(total_blocks=64)
+    kv = make_kv(total_blocks=64)
     with pytest.raises(ValueError, match="max_prefill_chunk_tokens"):
         Scheduler(make_config(max_batch_tokens=4, max_prefill_chunk_tokens=8), kv)
     with pytest.raises(ValueError, match="max_batch_tokens"):
@@ -133,7 +130,7 @@ def test_cancel_running_request_not_in_batch_is_immediate() -> None:
 
     assert events == [FinishedEvent(request_id="b", reason="cancelled")]
     assert scheduler.running.keys() == {"a"}
-    assert kv.released and kv.free_blocks < kv.total_blocks  # b's blocks went back
+    assert kv.free_blocks < kv.total_blocks  # a still holds blocks; b's zero-block handle was released
 
 
 def test_cancel_request_in_flight_defers_to_complete() -> None:

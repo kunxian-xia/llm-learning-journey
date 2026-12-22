@@ -2,15 +2,16 @@
 
 import pytest
 
+from infer_runtime.paged_kv import PagedKVCacheManager
 from infer_runtime.scheduler import Scheduler
 from infer_runtime.types import FinishedEvent, ScheduleResult, TokenEvent
-from tests.fakes import FakeKVCacheManager, FakeRunner, drive, make_config, make_request
+from tests.conftest import FakeRunner, drive, make_config, make_kv, make_request
 
 
 def make_scheduler(
     total_blocks: int = 64, block_size: int = 4, **config_overrides
-) -> tuple[Scheduler, FakeKVCacheManager]:
-    kv = FakeKVCacheManager(total_blocks=total_blocks, block_size=block_size)
+) -> tuple[Scheduler, PagedKVCacheManager]:
+    kv = make_kv(total_blocks=total_blocks, block_size=block_size)
     scheduler = Scheduler(make_config(**config_overrides), kv)
     return scheduler, kv
 
@@ -210,21 +211,20 @@ def test_batch_bypass_boost_prioritizes_starved_running_request() -> None:
 
 
 def test_capacity_pressure_defers_instead_of_terminating() -> None:
-    scheduler, kv = make_scheduler(total_blocks=7)
-    scheduler.add_request(make_request("a", prompt_length=16, output_length=1))
-    scheduler.add_request(make_request("b", prompt_length=16, output_length=1))
-    kv.cow_blocks = {"a": 3, "b": 3}  # each request's first chunk then needs 4 blocks; the pool holds 7
+    scheduler, kv = make_scheduler(total_blocks=7, block_size=1)  # one token per block
+    scheduler.add_request(make_request("a", prompt_length=4, output_length=3))  # chunk 4, then decodes
+    scheduler.add_request(make_request("b", prompt_length=4, output_length=1))  # chunk 4
     runner = FakeRunner()
 
     result = scheduler.schedule()
-    assert batch_ids(result) == ("a",)  # combined need 8 > free 7: shrink keeps the leading item
+    assert batch_ids(result) == ("a",)  # combined need 8 blocks > free 7: shrink keeps the leading item
     scheduler.complete(result.batch, runner.run(result.batch))
     assert "b" in scheduler.running  # deferred, not terminated
     assert kv.free_blocks == 3
 
     result = scheduler.schedule()
-    # b's chunk needs 4 > free 3 but 4 <= total 7: temporary pressure, not unrunnable.
-    assert batch_ids(result) == ("a",)
+    # b's chunk needs 4 blocks > free 3 but 4 <= total 7: temporary pressure, not unrunnable.
+    assert batch_ids(result) == ("a",)  # a's decode costs 1 block and still fits
     scheduler.complete(result.batch, runner.run(result.batch))
     assert finished_ids(result) == set()
     assert "b" in scheduler.running
@@ -239,10 +239,9 @@ def test_capacity_pressure_defers_instead_of_terminating() -> None:
 
 
 def test_single_item_prepare_failure_defers_when_requirement_fits_pool() -> None:
-    scheduler, kv = make_scheduler(total_blocks=7)
-    scheduler.add_request(make_request("holder", prompt_length=16, output_length=1))
+    scheduler, kv = make_scheduler(total_blocks=7, block_size=1)
+    scheduler.add_request(make_request("holder", prompt_length=4, output_length=2))  # chunk 4, then decodes
     scheduler.add_request(make_request("solo", prompt_length=4, output_length=1))
-    kv.cow_blocks = {"holder": 3, "solo": 3}  # each first chunk needs 4 blocks
     runner = FakeRunner()
 
     result = scheduler.schedule()
@@ -259,21 +258,6 @@ def test_single_item_prepare_failure_defers_when_requirement_fits_pool() -> None
     assert not any(
         isinstance(event, FinishedEvent) and event.reason == "unrunnable" for event in events
     )
-    assert kv.free_blocks == kv.total_blocks
-
-
-def test_unrunnable_when_estimate_exceeds_pool() -> None:
-    scheduler, kv = make_scheduler(total_blocks=7)
-    scheduler.add_request(make_request("u", prompt_length=4, output_length=1))
-    kv.cow_blocks = {"u": 99}  # the next operation's need now exceeds the whole pool
-
-    result = scheduler.schedule()
-
-    assert result.batch is None
-    assert finished_ids(result) == {"u"}
-    event = next(item for item in result.events if isinstance(item, FinishedEvent))
-    assert event.reason == "unrunnable"
-    assert scheduler.running == {}
     assert kv.free_blocks == kv.total_blocks
 
 

@@ -5,10 +5,11 @@ The scenario encodes the synchronous internal scheduler methods from
 per-request token streams, and every handle must be released.
 """
 
+from infer_runtime.paged_kv import PagedKVCacheManager
 from infer_runtime.scheduler import Scheduler
 from infer_runtime.types import FinishedEvent, ReadyBatch, TokenEvent, TokenizedRequest
-from tests.fakes import FakeKVCacheManager, FakeRunner, drive, make_config
-from tests.fakes import make_request as runtime_request
+from tests.conftest import FakeRunner, drive, make_config, make_kv
+from tests.conftest import make_request as runtime_request
 
 
 def make_requests() -> tuple[TokenizedRequest, ...]:
@@ -42,8 +43,8 @@ def run_contract_scenario(scheduler: Scheduler, runner: FakeRunner) -> None:
     assert observed
 
 
-def make_contract_scheduler() -> tuple[Scheduler, FakeKVCacheManager]:
-    kv = FakeKVCacheManager(total_blocks=16, block_size=4)
+def make_contract_scheduler() -> tuple[Scheduler, PagedKVCacheManager]:
+    kv = make_kv(total_blocks=16, block_size=4)
     scheduler = Scheduler(
         make_config(
             max_batch_tokens=16,
