@@ -75,6 +75,14 @@ def _paged_attention_kernel(
     kv_bound = history + tl.minimum(new_tokens, (tile + 1) * BLOCK_M)
     n_kv_tiles = tl.cdiv(kv_bound, BLOCK_N)
 
+    # Online softmax state, one entry per query row: m is the running max of
+    # all scores seen so far (so every exp() argument stays <= 0 and cannot
+    # overflow), l is the running softmax denominator and o the running
+    # numerator. The final attention output of each row is simply o / l, so
+    # l and o stream the two passes of an offline softmax (max, then the sum)
+    # into a single sweep over the KV tiles: each score is used once and then
+    # discarded, which is what lets the pool be read through the block table
+    # tile by tile instead of being gathered into a contiguous buffer.
     m = tl.full((BLOCK_M,), float("-inf"), dtype=tl.float32)
     l = tl.zeros((BLOCK_M,), dtype=tl.float32)
     o = tl.zeros((BLOCK_M, HEAD_DIM), dtype=tl.float32)
@@ -107,6 +115,13 @@ def _paged_attention_kernel(
         visible = key_ok[None, :] & (key_pos[None, :] <= q_pos[:, None])
         scores = tl.where(visible, scores, float("-inf"))
 
+        # Online softmax recurrence (FlashAttention, Dao et al.): fold this
+        # tile's scores into the running (m, l, o). A late-arriving larger
+        # max m_new shifts every past contribution by exp(m - m_new); alpha
+        # applies that one scalar correction to the accumulated l and o, so
+        # the past is rescaled in O(1) instead of being revisited. This is
+        # exact softmax, not an approximation -- only the order in which the
+        # per-key terms are accumulated differs from the offline formula.
         m_new = tl.maximum(m, tl.max(scores, 1))
         alpha = tl.exp(m - m_new)
         p = tl.exp(scores - m_new[:, None])
@@ -115,6 +130,8 @@ def _paged_attention_kernel(
                                         input_precision="ieee")
         m = m_new
 
+    # The normalization the whole recurrence built toward: o / l is the row's
+    # softmax output, sum of exp(s - m) * v divided by sum of exp(s - m).
     # Every row (padded ones included) sees at least key 0, so l > 0 here.
     out = (o / l[:, None]).to(Out.dtype.element_ty)
     tl.store(
