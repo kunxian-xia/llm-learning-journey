@@ -25,8 +25,9 @@ line-length = 120
 extend-select = ["UP", "BLE"]
 
 [tool.ruff.lint.per-file-ignores]
-# The pre-existing contract scenario catches broadly by design; keep it untouched.
-"tests/e2e/test_e2e.py" = ["BLE001"]
+# The contract scenario driver catches broadly by design: any runner error
+# must route through scheduler.fail rather than escape the loop.
+"tests/e2e/test_contract_scheduler.py" = ["BLE001"]
 # Simulated TP ranks must capture any thread exception to re-raise it in the
 # main test thread; a bare catch is the mechanism here.
 "tests/test_qwen25_tp.py" = ["BLE001"]

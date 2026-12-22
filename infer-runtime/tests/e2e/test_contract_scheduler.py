@@ -1,10 +1,45 @@
-"""Runs the static contract scenario from test_e2e.py against the real scheduler."""
+"""Drives the real scheduler through the three-request contract scenario.
+
+The scenario encodes the synchronous internal scheduler methods from
+``system_api.md``: three concurrent requests must drain to completion with
+per-request token streams, and every handle must be released.
+"""
 
 from infer_runtime.scheduler import Scheduler
-from infer_runtime.types import FinishedEvent, TokenEvent
-from tests.e2e.test_e2e import make_requests, run_contract_scenario
+from infer_runtime.types import FinishedEvent, ReadyBatch, TokenEvent, TokenizedRequest
 from tests.fakes import FakeKVCacheManager, FakeRunner, drive, make_config
 from tests.fakes import make_request as runtime_request
+
+
+def make_requests() -> tuple[TokenizedRequest, ...]:
+    return (
+        runtime_request("long", prompt_length=12, output_length=8),
+        runtime_request("medium", prompt_length=6, output_length=2),
+        runtime_request("short", prompt_length=2, output_length=2),
+    )
+
+
+def run_contract_scenario(scheduler: Scheduler, runner: FakeRunner) -> None:
+    """Drive add/schedule/complete (or fail) until no work remains."""
+    for request in make_requests():
+        scheduler.add_request(request)
+
+    observed: list[object] = []
+    while True:
+        result = scheduler.schedule()
+        observed.extend(result.events)
+        if result.batch is None:
+            break
+
+        batch: ReadyBatch = result.batch
+        try:
+            output = runner.run(batch)
+        except Exception as error:
+            observed.extend(scheduler.fail(batch, error))
+        else:
+            observed.extend(scheduler.complete(batch, output))
+
+    assert observed
 
 
 def make_contract_scheduler() -> tuple[Scheduler, FakeKVCacheManager]:
@@ -49,19 +84,4 @@ def test_contract_requests_generate_expected_token_streams() -> None:
     }
     assert finishes == {"long": "length", "medium": "length", "short": "length"}
     assert scheduler.running == {}
-    assert kv.free_blocks == kv.total_blocks
-
-
-def test_runtime_requests_flow_through_the_contract_scenario_types() -> None:
-    """The scenario's placeholder request dataclass is duck-type compatible."""
-    scheduler, kv = make_contract_scheduler()
-    for request in (
-        runtime_request("a", prompt_length=4, output_length=2),
-        runtime_request("b", prompt_length=2, output_length=1),
-    ):
-        scheduler.add_request(request)
-
-    events = drive(scheduler, FakeRunner())
-
-    assert {event.request_id for event in events if isinstance(event, FinishedEvent)} == {"a", "b"}
     assert kv.free_blocks == kv.total_blocks
