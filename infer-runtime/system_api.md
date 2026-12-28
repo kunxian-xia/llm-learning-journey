@@ -63,7 +63,8 @@ model calls continuously batch whatever steps are ready:
 ## Scope and invariants
 
 The scheduler owns a waiting queue and a running pool. Each running request is in exactly one phase: `PREFILL` or
-`DECODE`. There is one model batch in flight at a time. Normal scheduling does not preempt running requests.
+`DECODE`. There is one model batch in flight at a time. The scheduler can preempt requests between batches to
+reclaim KV capacity.
 
 The scheduler selects candidate work from waiting and running requests before asking the KV manager to prepare it.
 The manager confirms and allocates slots for the selected batch's KV writes. It does not reserve the request's entire
@@ -256,6 +257,11 @@ operation can fit. This bounds scheduling opportunities, not wall-clock time. Th
 temporary batch pressure from an operation that cannot fit even by itself; only the latter is unrunnable. A one-token
 decode can still be expensive when it reads a long KV history, so selection may use `context_length_before` as a cost
 estimate in addition to input-token count.
+
+When KV pressure blocks all eligible work, the scheduler can release other requests' cache handles so the oldest
+eligible request can finish. It pauses new admissions during this recovery. Preempted requests return to the waiting
+queue with their generated tokens intact. On readmission, they rebuild their committed KV history by replaying tokens
+without sampling or emitting them again, then resume decoding from the last sampled token.
 
 <a id="scheduler-complete"></a>
 ### `complete(batch, output) -> list[Event]`

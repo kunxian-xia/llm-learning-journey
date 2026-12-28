@@ -7,7 +7,7 @@ method and is not part of the API contract.
 """
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from .kv_cache import KVCacheManager
 from .types import (
@@ -33,6 +33,7 @@ class _WaitingEntry:
     request: TokenizedRequest
     arrival: int
     admission_bypasses: int = 0
+    generated_token_ids: list[int] = field(default_factory=list)
 
 
 @dataclass
@@ -72,6 +73,7 @@ class Scheduler:
         self.running: dict[RequestId, RunningRequest] = {}
         self._fairness: dict[RequestId, _Fairness] = {}
         self._in_flight: ReadyBatch | None = None
+        self._protected_request_id: RequestId | None = None
         self._next_arrival = 0
 
     # ------------------------------------------------------------------
@@ -128,8 +130,15 @@ class Scheduler:
         events.extend(self._reap_cancelled())
         events.extend(self._drop_unrunnable())
 
-        eligible, blocked_waiting = self._select_candidates()
+        if self._protected_request_id is None:
+            eligible, blocked_waiting = self._select_candidates()
+        else:
+            item = self._eligible_item(self._protected_request_id)
+            eligible = [item] if item is not None else []
+            blocked_waiting = self.waiting.copy()
         batch = self._build_batch(eligible, events)
+        if batch is None:
+            batch = self._recover_kv_capacity(eligible, events)
         self._accrue_bypasses(batch, eligible, blocked_waiting)
         if batch is not None:
             self._in_flight = batch
@@ -152,14 +161,16 @@ class Scheduler:
             sampled = sampled_by_id[item.request_id]
             if item.phase == "prefill":
                 state.prefill_cursor += len(item.input_ids)
-                if state.prefill_cursor >= len(state.request.prompt_token_ids):
+                if state.prefill_cursor == len(state.replay_input_ids or state.request.prompt_token_ids):
                     state.phase = "decode"
+                    state.replay_input_ids = ()
             else:
                 state.pending_decode_token_id = None
             if not item.sample_next_token:
                 continue
             if sampled is None:
                 raise ValueError(f"runner returned no token for sampling item {item.request_id!r}")
+            state.generated_token_ids.append(sampled)
             state.generated_token_count += 1
             finish = self._finish_reason(state, sampled)
             if finish is None:
@@ -275,6 +286,36 @@ class Scheduler:
             start = dropped_at + 1
         return None
 
+    def _recover_kv_capacity(self, eligible: list[BatchItem], events: list[Event]) -> ReadyBatch | None:
+        """Free KV for the oldest eligible request and protect it until it finishes."""
+        survivor = min(
+            (item for item in eligible if item.request_id in self.running),
+            key=lambda item: self._fairness[item.request_id].arrival,
+            default=None,
+        )
+        if survivor is None:
+            return None
+        victims = sorted(
+            (rid for rid in self.running if rid != survivor.request_id),
+            key=lambda rid: self._fairness[rid].arrival,
+            reverse=True,
+        )
+        for request_id in victims:
+            state = self.running[request_id]
+            entry = _WaitingEntry(
+                request=state.request,
+                arrival=self._fairness[request_id].arrival,
+                generated_token_ids=state.generated_token_ids,
+            )
+            self._release_running(request_id)
+            self.waiting.append(entry)
+            self.waiting.sort(key=lambda entry: entry.arrival)
+            self._protected_request_id = survivor.request_id
+            batch = self._build_batch([survivor], events)
+            if batch is not None or survivor.request_id not in self.running:
+                return batch
+        return None
+
     def _accrue_bypasses(
         self,
         batch: ReadyBatch | None,
@@ -300,23 +341,32 @@ class Scheduler:
 
     def _admit(self, entry: _WaitingEntry) -> None:
         request = entry.request
+        generated = entry.generated_token_ids
+        # Rebuild only committed history. The last sample is still pending decode.
+        replay = request.prompt_token_ids + tuple(generated[:-1]) if generated else ()
+        acquired = self.kv.open(replay or request.prompt_token_ids)
+        replay_complete = bool(replay) and acquired.matched_tokens == len(replay)
         self.waiting.remove(entry)
-        acquired = self.kv.open(request.prompt_token_ids)
         self.running[request.request_id] = RunningRequest(
             request=request,
-            phase="prefill",
+            phase="decode" if replay_complete else "prefill",
             # tokens already resident in the prefix cache skip (re)prefill
             prefill_cursor=acquired.matched_tokens,
-            generated_token_count=0,
-            pending_decode_token_id=None,
+            generated_token_count=len(generated),
+            pending_decode_token_id=generated[-1] if generated else None,
             cache_handle=acquired.handle,
+            generated_token_ids=generated,
+            replay_input_ids=() if replay_complete else replay,
         )
         self._fairness[request.request_id] = _Fairness(arrival=entry.arrival)
 
     def _release_running(self, request_id: RequestId) -> None:
-        state = self.running.pop(request_id)
+        state = self.running[request_id]
         self.kv.release(state.cache_handle)
+        del self.running[request_id]
         del self._fairness[request_id]
+        if request_id == self._protected_request_id:
+            self._protected_request_id = None
 
     def _eligible_item(self, request_id: RequestId) -> BatchItem | None:
         state = self.running.get(request_id)
@@ -328,11 +378,12 @@ class Scheduler:
         """Build the next batch item for a running request, or ``None``."""
         request = state.request
         if state.phase == "prefill":
-            if state.prefill_cursor >= len(request.prompt_token_ids):
+            prefill_tokens = state.replay_input_ids or request.prompt_token_ids
+            if state.prefill_cursor >= len(prefill_tokens):
                 return None
             stop = state.prefill_cursor + self.config.max_prefill_chunk_tokens
-            chunk = tuple(request.prompt_token_ids[state.prefill_cursor : stop])
-            sample_next_token = state.prefill_cursor + len(chunk) >= len(request.prompt_token_ids)
+            chunk = prefill_tokens[state.prefill_cursor : stop]
+            sample_next_token = not state.replay_input_ids and stop >= len(prefill_tokens)
             return BatchItem(
                 request_id=request.request_id,
                 phase="prefill",
@@ -340,6 +391,7 @@ class Scheduler:
                 context_length_before=state.prefill_cursor,
                 cache_handle=state.cache_handle,
                 sample_next_token=sample_next_token,
+                sampling=request.sampling,
             )
         if state.pending_decode_token_id is None:
             return None
@@ -353,6 +405,7 @@ class Scheduler:
             context_length_before=context_length_before,
             cache_handle=state.cache_handle,
             sample_next_token=True,
+            sampling=request.sampling,
         )
 
     def _reap_cancelled(self) -> list[Event]:
