@@ -75,4 +75,4 @@ jobs:
 
       - name: Run the scheduler e2e against Qwen2.5-0.5B-Instruct
         working-directory: infer-runtime
-        run: uv run --frozen --no-sync pytest tests/e2e/test_contract_scheduler.py -q -ra
+        run: uv run --frozen --no-sync pytest tests/e2e/test_scheduler_e2e.py -q -ra --log-cli-level=INFO

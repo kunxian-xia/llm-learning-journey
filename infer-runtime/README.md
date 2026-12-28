@@ -38,6 +38,32 @@ forward of that item's sequence, alone and batched.
 Install the `test` extra and run `pytest` from this directory. The text-to-text integration test uses a cached
 Qwen2.5-0.5B-Instruct checkpoint.
 
+## Async request API
+
+Use `AsyncScheduler` to submit tokenized requests and stream their token and finish events in an asyncio service.
+Start its scheduling loop once and share the instance across requests.
+
+```python
+import asyncio
+
+from infer_runtime import AsyncScheduler, Scheduler
+
+async def serve_requests(config, runner, requests, publish):
+    scheduler = AsyncScheduler(Scheduler(config, runner.manager), runner)
+    worker = asyncio.create_task(scheduler.run())
+
+    async def stream_request(request):
+        events = await scheduler.submit(request)
+        async for event in events:
+            await publish(event)
+
+    try:
+        await asyncio.gather(*(stream_request(request) for request in requests))
+    finally:
+        await scheduler.aclose()
+        await worker
+```
+
 ## Benchmark CI
 
 The [inference benchmark workflow](../.github/workflows/inference-benchmark.yml) runs

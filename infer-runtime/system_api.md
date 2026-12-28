@@ -395,36 +395,32 @@ waiting requests using the newly freed KV capacity.
 
 ## Service-facing asynchronous API
 
-The service-facing mental model is a long-lived scheduler that accepts requests, owns the scheduling loop, and
-delivers token and finish events back to the service. The service does not call `schedule`, `complete`, or `fail`
-directly. Those operations remain internal scheduler steps. This section describes the intended boundary; exact
-transport and shutdown semantics remain open design choices.
+The service creates an `AsyncScheduler` around a scheduler core and a model runner. It starts `run()` once as an
+asyncio task and receives one event stream per submitted request. The loop calls `schedule`, `complete`, and `fail`
+internally.
 
 ```python
-class Scheduler:
+class AsyncScheduler:
+    def __init__(self, scheduler: Scheduler, runner: ModelRunner): ...
     async def submit(self, request: TokenizedRequest) -> RequestStream: ...
     async def cancel(self, request_id: RequestId) -> None: ...
     async def run(self) -> None: ...
+    async def aclose(self) -> None: ...
 
-class ModelRunner:
-    async def run(self, batch: ReadyBatch) -> RunnerOutput: ...
-
-async def serve_request(scheduler: Scheduler, request: TokenizedRequest) -> None:
+async def serve_request(scheduler: AsyncScheduler, request: TokenizedRequest) -> None:
     events = await scheduler.submit(request)
     async for event in events:
         await service.publish(event)
 ```
 
-`submit` makes the request available to the scheduler and returns a per-request stream. The scheduler's run loop admits
-waiting requests, creates batches, awaits the model runner, commits or aborts KV work, and publishes resulting events
-to the matching streams. A stream yields `TokenEvent`s in that request's token order and ends with exactly one
-`FinishedEvent`. A scheduler failure or shutdown must also terminate open streams with a defined outcome.
+`submit` validates the request using the core and returns a single-consumer `AsyncIterator[Event]`. Each stream
+buffers up to the request's token budget plus its terminal event, so a slow consumer leaves other requests free to run.
+The caller can cancel a request if it stops consuming the stream. The scheduler rejects duplicate active IDs.
 
-Cancellation must be safe while the scheduler is planning or awaiting the runner. A request in an in-flight batch is
-marked for cancellation and cleaned up after the runner returns; its stream then receives one cancellation finish
-event. The implementation must define whether the runner call is awaited serially or can overlap with other work;
-the current invariant remains one model batch in flight at a time.
+The loop runs the synchronous model forward in a worker thread and awaits it before preparing the next batch.
+It saves the scheduler and KV bookkeeping for the event-loop thread. A runner error ends the affected streams with
+`reason="error"`. The loop continues serving other requests.
 
-This public async API is separate from the internal scheduling functions shown above. The current draft still needs to
-reconcile their signatures and define `RequestStream`, stream backpressure, duplicate IDs, scheduler startup and
-shutdown, and errors delivered after submission.
+`cancel` ends a queued request immediately. For an in-flight request, it lets the forward settle before freeing KV
+and emits one `FinishedEvent(reason="cancelled")`. `aclose` cancels outstanding requests and waits for any in-flight
+forward to settle. An unexpected scheduler failure terminates open streams with `reason="error"`.

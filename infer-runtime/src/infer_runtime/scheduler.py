@@ -150,6 +150,13 @@ class Scheduler:
         batch_ids = {item.request_id for item in batch.items}
         if len(output.items) != len(batch.items) or sampled_by_id.keys() != batch_ids:
             raise ValueError("runner output does not match the batch items")
+        for item in batch.items:
+            if (
+                item.sample_next_token
+                and sampled_by_id[item.request_id] is None
+                and not self.running[item.request_id].cancel_requested
+            ):
+                raise ValueError(f"runner returned no token for sampling item {item.request_id!r}")
         self.kv.commit_batch(batch.kv_layout)
         self._in_flight = None
 
@@ -157,6 +164,10 @@ class Scheduler:
         for item in batch.items:
             state = self.running.get(item.request_id)
             if state is None:  # defensive: cannot currently happen
+                continue
+            if state.cancel_requested:
+                self._release_running(item.request_id)
+                events.append(FinishedEvent(request_id=item.request_id, reason="cancelled"))
                 continue
             sampled = sampled_by_id[item.request_id]
             if item.phase == "prefill":
@@ -168,8 +179,7 @@ class Scheduler:
                 state.pending_decode_token_id = None
             if not item.sample_next_token:
                 continue
-            if sampled is None:
-                raise ValueError(f"runner returned no token for sampling item {item.request_id!r}")
+            assert sampled is not None
             state.generated_token_ids.append(sampled)
             state.generated_token_count += 1
             finish = self._finish_reason(state, sampled)
@@ -189,9 +199,11 @@ class Scheduler:
         self._in_flight = None
         events: list[Event] = []
         for item in batch.items:
-            if item.request_id in self.running:
+            state = self.running.get(item.request_id)
+            reason = "cancelled" if state is not None and state.cancel_requested else "error"
+            if state is not None:
                 self._release_running(item.request_id)
-            events.append(FinishedEvent(request_id=item.request_id, reason="error"))
+            events.append(FinishedEvent(request_id=item.request_id, reason=reason))
         return events
 
     # ------------------------------------------------------------------
@@ -432,8 +444,6 @@ class Scheduler:
             return "stop_token"
         if state.generated_token_count >= state.request.max_new_tokens:
             return "length"
-        if state.cancel_requested:
-            return "cancelled"
         return None
 
     def _require_in_flight(self, batch: ReadyBatch) -> None:

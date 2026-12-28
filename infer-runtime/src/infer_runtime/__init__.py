@@ -1,5 +1,6 @@
 """Inference serving runtime: scheduler, KV cache manager, and model runner."""
 
+from .async_scheduler import AsyncScheduler, RequestStream
 from .kv_cache import KVCacheManager
 from .scheduler import Scheduler
 from .types import (
@@ -24,6 +25,7 @@ from .types import (
 )
 
 __all__ = [
+    "AsyncScheduler",
     "BatchItem",
     "CacheHandle",
     "CachedPrefix",
@@ -36,6 +38,7 @@ __all__ = [
     "Phase",
     "ReadyBatch",
     "RequestId",
+    "RequestStream",
     "RunnerOutput",
     "RunningRequest",
     "SamplingConfig",
