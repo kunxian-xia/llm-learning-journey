@@ -74,6 +74,8 @@ class RunningRequest:
     pending_decode_token_id: int | None
     cache_handle: CacheHandle
     cancel_requested: bool = False
+    generated_token_ids: list[int] = field(default_factory=list)  # Includes the pending sample.
+    replay_input_ids: tuple[int, ...] = ()  # Committed history to rebuild after preemption.
 
 
 @dataclass(frozen=True)

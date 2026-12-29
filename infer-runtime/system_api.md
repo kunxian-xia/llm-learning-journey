@@ -18,6 +18,7 @@ not implement them.
   - [`fail`](#scheduler-fail)
 - [KV cache manager API](#kv-cache-manager-api-used-by-the-scheduler)
   - [`open`](#kv-open)
+  - [`total_blocks` and `block_size`](#kv-pool-geometry)
   - [`estimate_additional_blocks`](#kv-estimate-additional-blocks)
   - [`prepare_batch`](#kv-prepare-batch)
   - [`commit_batch`](#kv-commit-batch)
@@ -62,7 +63,8 @@ model calls continuously batch whatever steps are ready:
 ## Scope and invariants
 
 The scheduler owns a waiting queue and a running pool. Each running request is in exactly one phase: `PREFILL` or
-`DECODE`. There is one model batch in flight at a time. Normal scheduling does not preempt running requests.
+`DECODE`. There is one model batch in flight at a time. The scheduler can preempt requests between batches to
+reclaim KV capacity.
 
 The scheduler selects candidate work from waiting and running requests before asking the KV manager to prepare it.
 The manager confirms and allocates slots for the selected batch's KV writes. It does not reserve the request's entire
@@ -117,6 +119,7 @@ class SchedulerConfig:
     max_batch_tokens: int
     max_batch_seqs: int
     max_prefill_chunk_tokens: int
+    max_context_length: int
     max_running_requests: int | None = None
     max_admission_bypasses: int = 8
     max_batch_bypasses: int = 8
@@ -209,9 +212,9 @@ this state, not an entry in the running pool.
 <a id="scheduler-add-request"></a>
 ### `add_request(request) -> None`
 
-Accepts an already tokenized request from the service layer and appends it to the waiting queue. It rejects duplicate
-IDs, empty prompts, invalid output limits, requests exceeding model context, and requests whose maximum KV requirement
-exceeds the entire pool. It does not reserve memory or move the request into the running pool.
+Accepts an already tokenized request from the service layer and appends it to the waiting queue. It validates each
+request and rejects requests that are invalid or exceed the model’s configured limits. It does not reserve memory or
+move the request into the running pool.
 
 <a id="scheduler-cancel"></a>
 ### `cancel(request_id) -> list[Event]`
@@ -254,6 +257,11 @@ temporary batch pressure from an operation that cannot fit even by itself; only 
 decode can still be expensive when it reads a long KV history, so selection may use `context_length_before` as a cost
 estimate in addition to input-token count.
 
+When KV pressure blocks all eligible work, the scheduler can release other requests' cache handles so the oldest
+eligible request can finish. It pauses new admissions during this recovery. Preempted requests return to the waiting
+queue with their generated tokens intact. On readmission, they rebuild their committed KV history by replaying tokens
+without sampling or emitting them again, then resume decoding from the last sampled token.
+
 <a id="scheduler-complete"></a>
 ### `complete(batch, output) -> list[Event]`
 
@@ -274,6 +282,9 @@ not normal preemption.
 
 ```python
 class KVCacheManager:
+    total_blocks: int
+    block_size: int
+
     def open(self, token_ids: tuple[int, ...]) -> CachedPrefix: ...
     def estimate_additional_blocks(self, handle: CacheHandle, item: BatchItem) -> int: ...
     def prepare_batch(self, items: tuple[BatchItem, ...]) -> KVBatchLayout | None: ...
@@ -297,6 +308,14 @@ The contract mints a fresh handle per generation request today. A session-level 
 across a conversation's turns — would make every later turn a large `matched_tokens` hit, which is the shape
 `open` is designed to support.
 
+<a id="kv-pool-geometry"></a>
+### `total_blocks` and `block_size`
+
+Read-only pool geometry: `total_blocks` is the physical capacity of the KV block pool and `block_size` is the number
+of token slots per block. The scheduler uses them at `add_request` to reject requests whose maximum KV requirement
+exceeds the pool, and alongside `estimate_additional_blocks` to detect items that cannot fit the pool even when
+considered alone.
+
 <a id="kv-estimate-reservation"></a>
 <a id="kv-estimate-additional-blocks"></a>
 ### `estimate_additional_blocks(handle, item) -> int`
@@ -316,8 +335,10 @@ batch and returns the corresponding block tables, write-slot mappings, and conte
 selected batch cannot be prepared with currently available KV capacity; no partial allocation is retained. The
 scheduler may then choose a smaller candidate batch. If even one request's next operation cannot be prepared alone,
 the scheduler marks that request `unrunnable`; capacity pressure caused by combining requests is temporary and must not
-terminate them. The manager's decision confirms KV capacity only; the scheduler remains responsible for batch token,
-sequence, and runner-workspace limits.
+terminate them. A single-item failure caused only by currently free capacity below the item's requirement is the same
+temporary pressure: the scheduler defers the request rather than terminating it, because `unrunnable` is reserved for
+requirements that cannot fit the pool itself. The manager's decision confirms KV capacity only; the scheduler remains
+responsible for batch token, sequence, and runner-workspace limits.
 
 <a id="kv-commit-batch"></a>
 ### `commit_batch(layout) -> None`
@@ -373,36 +394,32 @@ waiting requests using the newly freed KV capacity.
 
 ## Service-facing asynchronous API
 
-The service-facing mental model is a long-lived scheduler that accepts requests, owns the scheduling loop, and
-delivers token and finish events back to the service. The service does not call `schedule`, `complete`, or `fail`
-directly. Those operations remain internal scheduler steps. This section describes the intended boundary; exact
-transport and shutdown semantics remain open design choices.
+The service creates an `AsyncScheduler` around a scheduler core and a model runner. It starts `run()` once as an
+asyncio task and receives one event stream per submitted request. The loop calls `schedule`, `complete`, and `fail`
+internally.
 
 ```python
-class Scheduler:
+class AsyncScheduler:
+    def __init__(self, scheduler: Scheduler, runner: ModelRunner): ...
     async def submit(self, request: TokenizedRequest) -> RequestStream: ...
     async def cancel(self, request_id: RequestId) -> None: ...
     async def run(self) -> None: ...
+    async def aclose(self) -> None: ...
 
-class ModelRunner:
-    async def run(self, batch: ReadyBatch) -> RunnerOutput: ...
-
-async def serve_request(scheduler: Scheduler, request: TokenizedRequest) -> None:
+async def serve_request(scheduler: AsyncScheduler, request: TokenizedRequest) -> None:
     events = await scheduler.submit(request)
     async for event in events:
         await service.publish(event)
 ```
 
-`submit` makes the request available to the scheduler and returns a per-request stream. The scheduler's run loop admits
-waiting requests, creates batches, awaits the model runner, commits or aborts KV work, and publishes resulting events
-to the matching streams. A stream yields `TokenEvent`s in that request's token order and ends with exactly one
-`FinishedEvent`. A scheduler failure or shutdown must also terminate open streams with a defined outcome.
+`submit` validates the request using the core and returns a single-consumer `AsyncIterator[Event]`. Each stream
+buffers up to the request's token budget plus its terminal event, so a slow consumer leaves other requests free to run.
+The caller can cancel a request if it stops consuming the stream. The scheduler rejects duplicate active IDs.
 
-Cancellation must be safe while the scheduler is planning or awaiting the runner. A request in an in-flight batch is
-marked for cancellation and cleaned up after the runner returns; its stream then receives one cancellation finish
-event. The implementation must define whether the runner call is awaited serially or can overlap with other work;
-the current invariant remains one model batch in flight at a time.
+The loop runs the synchronous model forward in a worker thread and awaits it before preparing the next batch.
+It saves the scheduler and KV bookkeeping for the event-loop thread. A runner error ends the affected streams with
+`reason="error"`. The loop continues serving other requests.
 
-This public async API is separate from the internal scheduling functions shown above. The current draft still needs to
-reconcile their signatures and define `RequestStream`, stream backpressure, duplicate IDs, scheduler startup and
-shutdown, and errors delivered after submission.
+`cancel` ends a queued request immediately. For an in-flight request, it lets the forward settle before freeing KV
+and emits one `FinishedEvent(reason="cancelled")`. `aclose` cancels outstanding requests and waits for any in-flight
+forward to settle. An unexpected scheduler failure terminates open streams with `reason="error"`.
