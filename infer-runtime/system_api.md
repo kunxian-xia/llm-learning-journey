@@ -212,10 +212,9 @@ this state, not an entry in the running pool.
 <a id="scheduler-add-request"></a>
 ### `add_request(request) -> None`
 
-Accepts an already tokenized request from the service layer and appends it to the waiting queue. It rejects duplicate
-IDs, empty prompts, invalid output limits, requests exceeding model context (`max_context_length`), and requests whose
-maximum KV requirement, computed with the manager's `block_size`, exceeds `total_blocks`. It does not reserve memory
-or move the request into the running pool.
+Accepts an already tokenized request from the service layer and appends it to the waiting queue. It validates each
+request and rejects requests that are invalid or exceed the model’s configured limits. It does not reserve memory or
+move the request into the running pool.
 
 <a id="scheduler-cancel"></a>
 ### `cancel(request_id) -> list[Event]`
