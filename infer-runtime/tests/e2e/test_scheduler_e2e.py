@@ -115,9 +115,7 @@ def test_sync_scheduler_processes_concurrent_requests(checkpoint_model) -> None:
 
 def test_async_scheduler_continuously_batches_text_prompts(checkpoint_model, monkeypatch: pytest.MonkeyPatch) -> None:
     model, tokenizer = checkpoint_model
-    core, runner = make_stack(model, num_blocks=64)
-    scheduler = AsyncScheduler(core, runner)
-    max_new_tokens = 32
+    max_new_tokens = 128
     eos_token_ids = model.generation_config.eos_token_id
     stop_ids = frozenset((eos_token_ids,) if isinstance(eos_token_ids, int) else eos_token_ids)
     requests = {}
@@ -127,6 +125,13 @@ def test_async_scheduler_continuously_batches_text_prompts(checkpoint_model, mon
         )
         token_ids = tuple(tokenizer(formatted, add_special_tokens=False).input_ids)
         requests[request_id] = TokenizedRequest(request_id, token_ids, max_new_tokens, stop_ids, GREEDY)
+
+    num_blocks = sum(
+        (len(request.prompt_token_ids) + request.max_new_tokens + BLOCK_SIZE - 1) // BLOCK_SIZE
+        for request in requests.values()
+    )
+    core, runner = make_stack(model, num_blocks=num_blocks)
+    scheduler = AsyncScheduler(core, runner)
 
     batches = []
     run = runner.run
