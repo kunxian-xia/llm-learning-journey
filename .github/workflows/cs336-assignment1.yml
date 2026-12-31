@@ -35,6 +35,7 @@ jobs:
         uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
         with:
           working-directory: cs336/assignment1-basics
+          version: "0.14.0" # pin uv: version churn invalidates its own cache (see runner disk incident 2026-12)
           python-version: "3.12"
           enable-cache: true
           cache-dependency-glob: cs336/assignment1-basics/uv.lock
